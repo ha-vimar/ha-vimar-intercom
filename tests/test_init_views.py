@@ -243,6 +243,14 @@ def test_json_that_is_not_an_object_is_ignored_too(views, monkeypatch, text):
     assert [m["type"] for m in got] == ["state"]
 
 
+def test_json_nested_too_deep_is_ignored_too(views, monkeypatch):
+    # json.loads raises RecursionError (not a ValueError) on "[[[[…": it left
+    # _handle_text, the socket loop caught it and dropped the client, and the
+    # status after it was never read.
+    got = _action(views, monkeypatch, ViewHub(), _msg("text", "[" * 100_000), {"action": "status"})
+    assert [m["type"] for m in got] == ["state"]
+
+
 @pytest.mark.parametrize("action", sorted(["command", "probe", "scan", "register", "reconnect"]))
 def test_admin_actions_are_refused_to_other_users(views, monkeypatch, action):
     hub = ViewHub()

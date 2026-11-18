@@ -214,7 +214,7 @@ class VimarAudioWSView(HomeAssistantView):
     async def _handle_text(self, ws: web.WebSocketResponse, text: str, is_admin: bool):
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):  # RecursionError: nested too deep
             return
         if not isinstance(data, dict):  # "[]", "5": ignored like invalid JSON
             return

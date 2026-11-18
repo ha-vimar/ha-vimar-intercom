@@ -234,6 +234,15 @@ def test_invalid_json_is_ignored(views, monkeypatch):
     assert _action(views, monkeypatch, ViewHub(), _msg("text", "{not json")) == []
 
 
+@pytest.mark.parametrize("text", ["[]", '"status"', "5", "null"])
+def test_json_that_is_not_an_object_is_ignored_too(views, monkeypatch, text):
+    # Valid JSON but not an object: data.get() raised AttributeError, the
+    # socket loop caught it and dropped the client, and the status after it
+    # was never read.
+    got = _action(views, monkeypatch, ViewHub(), _msg("text", text), {"action": "status"})
+    assert [m["type"] for m in got] == ["state"]
+
+
 @pytest.mark.parametrize("action", sorted(["command", "probe", "scan", "register", "reconnect"]))
 def test_admin_actions_are_refused_to_other_users(views, monkeypatch, action):
     hub = ViewHub()

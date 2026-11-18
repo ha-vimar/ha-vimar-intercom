@@ -216,6 +216,8 @@ class VimarAudioWSView(HomeAssistantView):
             data = json.loads(text)
         except json.JSONDecodeError:
             return
+        if not isinstance(data, dict):  # "[]", "5": ignored like invalid JSON
+            return
 
         action = data.get("action")
         _LOGGER.debug("WS action received: %s (data=%s)", action, data)

@@ -147,7 +147,8 @@ def _host_of(uri_or_via: str) -> str:
     """L'host di un URI SIP («sip:55001@192.168.0.5:5060;x») o di un Via
     («SIP/2.0/UDP 192.168.0.5:5060;branch=…»)."""
     s = uri_or_via.split(";")[0].strip()
-    s = s.rsplit("@", 1)[-1].split()[-1]
+    words = s.rsplit("@", 1)[-1].split()
+    s = words[-1] if words else ""  # an empty Via ("Via: ") has no host
     # Without a user part (`sip:192.168.0.5:5060`) the scheme is still in front of the host.
     if s.lower().startswith(("sip:", "sips:")):
         s = s.split(":", 1)[1]

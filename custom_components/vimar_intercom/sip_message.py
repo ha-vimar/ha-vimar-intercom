@@ -152,6 +152,8 @@ def _host_of(uri_or_via: str) -> str:
     # Without a user part (`sip:192.168.0.5:5060`) the scheme is still in front of the host.
     if s.lower().startswith(("sip:", "sips:")):
         s = s.split(":", 1)[1]
+    if s.startswith("["):  # IPv6 reference ("[fe80::1]:5060"): the address inside the brackets
+        return s[1:].split("]", 1)[0]
     return s.rsplit(":", 1)[0] if s.count(":") == 1 else s
 
 

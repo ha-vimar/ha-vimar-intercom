@@ -341,6 +341,12 @@ def test_parse_sdp_direzione_e_formati():
     ("sip:192.168.0.5", "192.168.0.5"),
     ("sips:192.168.0.5:5061", "192.168.0.5"),
     ("SIP:55001@192.168.0.5", "192.168.0.5"),
+    # IPv6 references are bracketed (RFC 3261 §25.1): the host is the address without
+    # brackets and port, the form a socket gives as the sender.
+    ("sip:55001@[fe80::1]:5060;transport=udp", "fe80::1"),
+    ("sip:[fe80::1]:5060", "fe80::1"),
+    ("sip:[fe80::1]", "fe80::1"),
+    ("SIP/2.0/UDP [fe80::1]:5060;branch=z9hG4bKx", "fe80::1"),
 ])
 def test_host_of(testo, host):
     assert sip._host_of(testo) == host

@@ -1155,7 +1155,8 @@ def _load_or_create_pin(path: str) -> str:
             pin = json.load(f)["pincode"]
         os.chmod(path, 0o600)
         return pin
-    except (OSError, ValueError, KeyError):
+    # TypeError: JSON that is not an object; RecursionError: nested too deep
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass
     pin = _new_pin()
     _save_pin(path, pin)

@@ -7,6 +7,7 @@ errori su file mancante o non-SQLite.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 
@@ -92,6 +93,25 @@ def test_uri_characters_in_the_file_name_are_not_read_as_uri_syntax(tmp_path, na
     _make_db(db)
 
     assert rubrica_import.parse_rubrica_file(str(db), gid="101")["sga"] == "55001"
+
+
+def _unc_alias(path):
+    """The same file reached through a path that starts with '//': a UNC path on
+    Windows (the drive's admin share on localhost), '//' + path on POSIX."""
+    p = str(path.resolve()).replace("\\", "/")
+    alias = f"//localhost/{p[0]}${p[2:]}" if sys.platform == "win32" else "/" + p
+    if not os.path.exists(alias):
+        pytest.skip("no UNC alias for the test folder (admin share disabled?)")
+    return alias
+
+
+def test_a_unc_path_opens(tmp_path):
+    """'//server/share/x.db' in a 'file:' URI would make the server the URI authority,
+    which SQLite refuses: the path needs an empty authority in front."""
+    db = tmp_path / "rubrica.db"
+    _make_db(db)
+
+    assert rubrica_import.parse_rubrica_file(_unc_alias(db), gid="101")["sga"] == "55001"
 
 
 def test_missing_file_raises_rubrica_import_error(tmp_path):

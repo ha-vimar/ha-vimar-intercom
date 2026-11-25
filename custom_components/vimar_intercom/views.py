@@ -220,6 +220,8 @@ class VimarAudioWSView(HomeAssistantView):
             return
 
         action = data.get("action")
+        if not isinstance(action, str):  # [..] or {..} cannot even be looked up in a set
+            action = None
         _LOGGER.debug("WS action received: %s (data=%s)", action, data)
         if action in ADMIN_WS_ACTIONS and not is_admin:
             # SIP MESSAGE arbitrari, scansioni e registrazione: roba da amministratore.

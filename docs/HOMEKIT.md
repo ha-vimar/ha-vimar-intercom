@@ -78,7 +78,9 @@ Settings → Devices & services → Vimar Intercom → Configure → HomeKit:
 - A new setup code is picked when the last Home app removes the accessory, after 10 wrong codes in a
   row (someone may be guessing it; a warning goes to the log), and when HomeKit is turned off before
   it was paired. The old code, which may have been in a screenshot or with a previous owner, no
-  longer pairs. HAP-python itself has no limit on pairing attempts.
+  longer pairs. HAP-python itself has no limit on pairing attempts before 5.2; from 5.2 on it refuses
+  pairing for 60 seconds after five wrong codes, so after the code changed the new one may have to
+  wait a minute.
 - Who can use the doorbell in the Home app is decided by Apple Home, not by Home Assistant: whoever
   pairs it, and everyone the home is shared with, sees the video, talks and opens the gate.
   `allowed_users` does not apply to them.

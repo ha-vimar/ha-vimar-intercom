@@ -6,6 +6,16 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.30] - 2026-12-02
+
+### Bug fixes
+
+- The /av stream no longer deletes its temporary SDP file on Home Assistant's event loop ([#239](https://github.com/ha-vimar/ha-vimar-intercom/pull/239)).
+
+### Other changes
+
+- ci: bump home-assistant/actions/hassfest from 86d4564712fa02543c808e3a693dd04f9d3f8361 to 9e9565e68f5a70d874202871f4c4064d23814235 ([#237](https://github.com/ha-vimar/ha-vimar-intercom/pull/237))
+
 ## [1.0.29] - 2026-11-23
 
 ### Bug fixes

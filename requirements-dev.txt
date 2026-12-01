@@ -1,10 +1,10 @@
 pytest==9.2.0
 pytest-cov==7.1.0
-ruff==0.17.3
-pycryptodome==4.2.0
+ruff==0.17.6
+pycryptodome==4.6.0
 requests==2.34.2
 cryptography==50.0.2
-pyyaml==6.0.3
-HAP-python==5.0.0
+pyyaml==6.0.4
+HAP-python==5.2.0
 PyQRCode==1.2.1
 base36==0.1.1

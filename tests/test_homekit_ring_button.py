@@ -5,6 +5,7 @@ rooms, names and automations on the IIDs, and the gate would have to be set up
 again in the Home app.
 """
 import types
+from importlib.metadata import version
 
 import pytest
 
@@ -69,3 +70,66 @@ def test_a_ring_presses_the_button_when_it_is_on():
     acc._char_ring_switch = types.SimpleNamespace(set_value=pressed.append)
     acc.ring()
     assert pressed == [0]
+
+
+# The IIDs the accessory had with HAP-python 5.0, before 5.2 put an Active
+# characteristic in every stream management service. Paired Home apps keyed
+# rooms, names and automations on them: they must not move, the gate least of
+# all.
+_STREAM = ("SupportedVideoStreamConfiguration", "SupportedAudioStreamConfiguration",
+           "SupportedRTPConfiguration", "SelectedRTPStreamConfiguration",
+           "StreamingStatus", "SetupEndpoints")
+PAIRED_IIDS = [
+    ("AccessoryInformation", None, 1), ("AccessoryInformation", "Identify", 2),
+    ("AccessoryInformation", "Manufacturer", 3), ("AccessoryInformation", "Model", 4),
+    ("AccessoryInformation", "Name", 5), ("AccessoryInformation", "SerialNumber", 6),
+    ("AccessoryInformation", "FirmwareRevision", 7),
+    ("Microphone", None, 8), ("Microphone", "Volume", 9), ("Microphone", "Mute", 10),
+    *[item for first in (11, 18, 25) for item in (
+        ("CameraRTPStreamManagement", None, first),
+        *[("CameraRTPStreamManagement", c, first + 1 + i) for i, c in enumerate(_STREAM)])],
+    ("Doorbell", None, 32), ("Doorbell", "ProgrammableSwitchEvent", 33),
+    ("Speaker", None, 36), ("Speaker", "Mute", 37), ("Speaker", "Volume", 38),
+    ("LockMechanism", None, 39), ("LockMechanism", "LockCurrentState", 40),
+    ("LockMechanism", "LockTargetState", 41), ("LockMechanism", "Name", 42),
+]
+
+
+PYHAP_52 = tuple(int(x) for x in version("HAP-python").split(".")[:2]) >= (5, 2)
+
+
+def iid_list(acc, *, new_in_52=False):
+    """(service, characteristic, IID) in order; the characteristics pyhap 5.2
+    added to the stream services are left out, or are the only ones listed."""
+    out = []
+    for s in acc.services:
+        if not new_in_52:
+            out.append((s.display_name, None, acc.iid_manager.get_iid(s)))
+        for c in s.characteristics:
+            added = s.display_name == "CameraRTPStreamManagement" and c.display_name == "Active"
+            if added == new_in_52:
+                out.append((s.display_name, c.display_name, acc.iid_manager.get_iid(c)))
+    return out
+
+
+def test_the_iids_of_paired_home_apps_stay_with_any_pyhap():
+    """On HAP-python 5.2 every IID from the doorbell on moved by three, the
+    gate's included."""
+    assert iid_list(build()) == PAIRED_IIDS
+    with_button = iid_list(build(ring_button=True))
+    assert [x for x in with_button if x[0] != "StatelessProgrammableSwitch"] == PAIRED_IIDS
+    assert ("StatelessProgrammableSwitch", None, 34) in with_button
+
+
+def test_pyhap_52s_stream_characteristics_take_iids_of_their_own():
+    """Whatever pyhap adds to the stream services goes after all of ours and
+    stays put: one IID each, never one already in use."""
+    acc = build(ring_button=True)
+    added = [iid for _s, _c, iid in iid_list(acc, new_in_52=True)]
+    # With 5.0 there is nothing to check; with 5.2 there must be one per stream.
+    assert len(added) == (3 if PYHAP_52 else 0)
+    ours = [iid for _s, _c, iid in iid_list(acc)]
+    assert len(set(added)) == len(added)
+    assert not set(added) & set(ours)
+    assert all(iid > max(ours) for iid in added)
+    assert added == [iid for _s, _c, iid in iid_list(build(), new_in_52=True)]

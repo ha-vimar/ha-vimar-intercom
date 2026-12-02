@@ -330,3 +330,42 @@ def test_restarting_the_av_ffmpeg_removes_the_old_sdp(monkeypatch):
     first, second = asyncio.run(run())
     assert not os.path.exists(first) and not os.path.exists(second)
     assert av._av_sdp_file is None
+
+
+def _bare_av_state(monkeypatch, sdp_file):
+    monkeypatch.setattr(av, "av_ffmpeg_proc", None)
+    monkeypatch.setattr(av, "_av_stopping", False)
+    monkeypatch.setattr(av, "_av_clients", set())
+    monkeypatch.setattr(av, "_idle_stop", None)
+    monkeypatch.setattr(av, "_av_sdp_file", sdp_file)
+    monkeypatch.setattr(media, "audio_proto", None)
+    monkeypatch.setattr(media, "video_proto", None)
+
+
+def test_stopping_the_av_ffmpeg_removes_the_sdp_off_the_event_loop(monkeypatch, tmp_path):
+    """os.unlink is blocking file I/O: Home Assistant (and the HACS review,
+    hacs/default#14889) wants it in the executor, never on the loop thread."""
+    import threading
+
+    sdp = tmp_path / "av.sdp"
+    sdp.write_text("v=0\n")
+    _bare_av_state(monkeypatch, str(sdp))
+    threads = []
+    real_unlink = os.unlink
+
+    def unlink(path):
+        threads.append(threading.current_thread())
+        real_unlink(path)
+
+    monkeypatch.setattr(av.os, "unlink", unlink)
+    loop_thread = threading.current_thread()  # asyncio.run drives the loop here
+    asyncio.run(av._stop_av_ffmpeg_locked())
+    assert threads and threads[0] is not loop_thread
+    assert not sdp.exists()
+    assert av._av_sdp_file is None
+
+
+def test_stopping_the_av_ffmpeg_ignores_an_sdp_that_cannot_be_removed(monkeypatch, tmp_path):
+    _bare_av_state(monkeypatch, str(tmp_path / "gone.sdp"))  # never created
+    asyncio.run(av._stop_av_ffmpeg_locked())
+    assert av._av_sdp_file is None

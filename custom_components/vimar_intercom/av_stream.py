@@ -457,8 +457,9 @@ async def _stop_av_ffmpeg_locked():
         media.audio_proto.forward_av = False
     if _av_sdp_file:
         # ffmpeg has read it by now; a failed start leaves it behind too.
+        # Off the event loop: HA flags blocking file I/O there (hacs/default#14889).
         with contextlib.suppress(OSError):
-            os.unlink(_av_sdp_file)
+            await asyncio.get_running_loop().run_in_executor(None, os.unlink, _av_sdp_file)
         _av_sdp_file = None
     if av_ffmpeg_proc:
         proc = av_ffmpeg_proc

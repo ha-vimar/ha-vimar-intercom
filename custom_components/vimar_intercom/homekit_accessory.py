@@ -59,6 +59,8 @@ from pyhap.camera import (
     Camera,
 )
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
+from pyhap.iid_manager import IIDManager
+from pyhap.service import Service
 from pyhap.util import to_base64_str
 
 from . import homekit_media as hkm
@@ -123,6 +125,36 @@ _RESOLUTIONS = [
 
 _PIN_NOTIFICATION = f"{DOMAIN}_homekit_pairing"
 
+# The first IID, minus one, for characteristics pyhap added to its own services
+# after Home apps were paired (see _StableIIDManager): ours stay below it.
+_LATE_IID_BASE = 100
+
+
+class _StableIIDManager(IIDManager):
+    """pyhap's numbering, except for the Active characteristic HAP-python 5.2
+    added to every stream management service.
+
+    The streams come first, so with 5.2 every IID from the doorbell on moved
+    by three, the gate's included, and the Home app keys rooms, names and
+    automations on them. Those characteristics get IIDs of their own instead,
+    after ours: the rest keep the IIDs they had with 5.0.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._service = None
+        self._late = 0
+
+    def get_iid_for_obj(self, obj) -> int:
+        # pyhap assigns a service, then each of its characteristics.
+        if isinstance(obj, Service):
+            self._service = obj
+        elif (obj.display_name == "Active" and self._service is not None
+              and self._service.display_name == "CameraRTPStreamManagement"):
+            self._late += 1
+            return _LATE_IID_BASE + self._late
+        return super().get_iid_for_obj(obj)
+
 
 class VimarDoorbell(Camera):
     """HomeKit video doorbell: video, two-way audio, ring, gate."""
@@ -156,7 +188,7 @@ class VimarDoorbell(Camera):
             # Views at once (iPhone, Mac, Watch).
             "stream_count": 3,
         }
-        super().__init__(options, driver, name)
+        super().__init__(options, driver, name, iid_manager=_StableIIDManager())
         self._hass = hass
         self._hub = hub
         self._smooth = smooth

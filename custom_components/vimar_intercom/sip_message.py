@@ -15,6 +15,15 @@ from . import runtime as R
 _LOGGER = logging.getLogger(__name__)
 
 
+# RFC 3261 7.3.3 (and the RFCs that added a short form): a UA must accept both names.
+_COMPACT_HEADERS = {
+    "a": "accept-contact", "b": "referred-by", "c": "content-type", "e": "content-encoding",
+    "f": "from", "i": "call-id", "k": "supported", "l": "content-length", "m": "contact",
+    "o": "event", "r": "refer-to", "s": "subject", "t": "to", "u": "allow-events",
+    "v": "via", "x": "session-expires",
+}
+
+
 def _parse(msg):
     parts = msg.split("\r\n\r\n", 1)
     body = parts[1] if len(parts) > 1 else ""
@@ -37,6 +46,7 @@ def _parse(msg):
         if ":" in line:
             k, v = line.split(":", 1)
             key = k.strip().lower()
+            key = _COMPACT_HEADERS.get(key, key)
             if key == "via":
                 via_list.append(v.strip())
             elif key == "record-route":

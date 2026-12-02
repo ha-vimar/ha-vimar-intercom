@@ -6,6 +6,21 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.31] - 2026-12-02
+
+> **⚠ Before you update**
+>
+> - if your doorbell was already paired in the Home app and you ran an earlier version on Home Assistant 2026.12, open the Home app once after updating and check the gate's room, name and automations ([#242](https://github.com/ha-vimar/ha-vimar-intercom/pull/242)).
+
+### Bug fixes
+
+- HomeKit pairing works with HAP-python 5.2 (Home Assistant 2026.12) ([#241](https://github.com/ha-vimar/ha-vimar-intercom/pull/241)).
+- With HAP-python 5.2 (Home Assistant 2026.12) the HomeKit doorbell keeps the identifiers it already has in the Home app, so rooms, names and automations of the gate stay as they are ([#242](https://github.com/ha-vimar/ha-vimar-intercom/pull/242)).
+
+### Other changes
+
+- chore: bump the dev-tools group with 4 updates ([#238](https://github.com/ha-vimar/ha-vimar-intercom/pull/238))
+
 ## [1.0.30] - 2026-12-02
 
 ### Bug fixes

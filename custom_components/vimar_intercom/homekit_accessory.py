@@ -998,8 +998,9 @@ def _close_quietly(sock) -> None:
 # ─── HAP server and pairing ─────────────────────────────────────────
 
 
-# Wrong setup codes in a row before the code changes. pyhap itself has no
-# limit: without one, the eight digits can be tried one after another.
+# Wrong setup codes in a row before the code changes. pyhap has no limit before
+# 5.2, and from 5.2 on only pauses for 60 s every five failures: without this
+# one, the eight digits can be tried one after another.
 MAX_PAIR_FAILURES = 10
 
 
@@ -1037,6 +1038,16 @@ class _Driver(AccessoryDriver):
         does. Runs in the executor, as pyhap's own persist does."""
         super().persist()
         os.chmod(self.persist_file, 0o600)
+
+    @property
+    def srp_verifier(self):
+        """pyhap 5.0 assigns this attribute; in 5.2 it is a read-only property
+        over ``_srp_verifier``. One property with a setter serves both."""
+        return self._srp_verifier
+
+    @srp_verifier.setter
+    def srp_verifier(self, verifier) -> None:
+        self._srp_verifier = verifier
 
     def setup_srp_verifier(self) -> None:
         """pyhap builds a verifier at every pair-setup M1 and checks the code

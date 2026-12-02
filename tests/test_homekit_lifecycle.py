@@ -7,6 +7,7 @@ sink for good, or left ffmpeg running. And three parties can close a session
 (the phone, the panel hanging up, ffmpeg exiting), sometimes at once.
 """
 import asyncio
+import hashlib
 import os
 import socket
 from types import SimpleNamespace
@@ -975,6 +976,9 @@ def _driver(**callbacks):
     d = hk._Driver.__new__(hk._Driver)
     d.state = FakeState()
     d.async_persist = lambda: None
+    d.accessory = None                              # pyhap 5.2 reads these three
+    d._failed_pairing_attempts = 0
+    d._pairing_lockout_until = 0.0
     d._pair_failures = 0
     d._on_pairing_change = callbacks.get("changed", lambda _p: None)
     d._on_pair_failures = callbacks.get("failures")
@@ -992,8 +996,8 @@ def test_unpairing_one_of_two_controllers_keeps_the_code():
 
 
 def test_ten_wrong_codes_in_a_row_change_the_code():
-    """pyhap has no limit on pairing attempts: the eight digits could be tried
-    one after another."""
+    """pyhap has no limit on pairing attempts before 5.2, and only a pause from
+    5.2 on: the eight digits could be tried one after another."""
     tripped = []
     d = _driver(failures=tripped.append)
     for _ in range(hk.MAX_PAIR_FAILURES - 1):
@@ -1020,6 +1024,118 @@ def test_pyhaps_verifier_is_the_counting_one():
     d.srp_verifier._inner = type("V", (), {"verify": lambda _s, m: b"ok" if m == b"good" else None})()
     assert d.srp_verifier.verify(b"bad") is None and d.srp_verifier.verify(b"good") == b"ok"
     assert results == [False, True]
+
+
+def _pair_setup(handler, code):
+    """What a phone does in pair-setup up to M3, through pyhap's own HTTP
+    handler. Returns (M4, the phone's session key, the proof it expects back);
+    the reply to M1 alone, when that is refused, is (M2, None, None)."""
+    import h11
+    from pyhap import tlv
+    from pyhap.hap_handler import HAP_TLV_TAGS as T
+    from pyhap.params import get_srp_context
+
+    def post(*items):
+        body = tlv.encode(*items)
+        request = h11.Request(method="POST", target="/pair-setup", headers=[("Host", "x")])
+        response = handler.dispatch(request, body)
+        assert response.status_code == 200, "pyhap failed on the request"
+        return tlv.decode(response.body)
+
+    m2 = post(T.REQUEST_TYPE, b"\x00", T.SEQUENCE_NUM, b"\x01")
+    if T.ERROR_CODE in m2:
+        return m2, None, None
+
+    ctx = get_srp_context(3072, hashlib.sha512, 16)
+    n, g, size = ctx["N"], ctx["g"], ctx["N_len"] // 8
+
+    def h(*parts):
+        return hashlib.sha512(b"".join(parts)).digest()
+
+    def num(data):
+        return int.from_bytes(data, "big")
+
+    def raw(value):
+        return value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+    salt, b_pub = m2[T.SALT], num(m2[T.PUBLIC_KEY])
+    a = 0x1234567890ABCDEF << 192
+    a_pub = pow(g, a, n)
+    k = num(h(raw(n), g.to_bytes(size, "big")))
+    x = num(h(salt, h(b"Pair-Setup:" + code)))
+    u = num(h(a_pub.to_bytes(size, "big"), b_pub.to_bytes(size, "big")))
+    key = h(raw(pow(b_pub - k * pow(g, x, n), a + u * x, n)))
+    # pyhap carries the key as a number: no leading zero bytes.
+    key = raw(num(key))
+    group = bytes(i ^ j for i, j in zip(h(raw(n)), h(raw(g)), strict=True))
+    proof = h(group, h(b"Pair-Setup"), salt, raw(a_pub), raw(b_pub), key)
+    m4 = post(T.SEQUENCE_NUM, b"\x03", T.PUBLIC_KEY, raw(a_pub), T.PASSWORD_PROOF, proof)
+    return m4, key, h(raw(a_pub), proof, key)
+
+
+def _pair_handler(driver):
+    from pyhap.hap_handler import HAPServerHandler
+    return HAPServerHandler(driver, ("192.0.2.1", 50000))
+
+
+def test_pair_setup_goes_from_m1_to_m4_and_wrong_codes_are_counted():
+    """The whole exchange, as a phone does it, with whatever pyhap is installed:
+    on pyhap 5.2 it stopped at M1, the verifier could not be replaced."""
+    from pyhap.hap_handler import HAP_TLV_TAGS as T
+    d = _driver()
+    d.state.clients = 0                             # not paired yet
+    handler = _pair_handler(d)
+
+    reply, _key, _proof = _pair_setup(handler, b"999-99-999")
+    assert reply[T.SEQUENCE_NUM] == b"\x04" and T.ERROR_CODE in reply
+    assert d._pair_failures == 1, "the wrong code was counted"
+
+    reply, key, proof = _pair_setup(handler, d.state.pincode)
+    assert reply[T.SEQUENCE_NUM] == b"\x04" and T.ERROR_CODE not in reply
+    assert reply[T.PASSWORD_PROOF] == proof, "the accessory knows the code too"
+    # What M5 reads next.
+    assert d.srp_verifier.get_session_key() == int.from_bytes(key, "big")
+    assert d._pair_failures == 0, "the right code resets the count"
+
+
+def test_ten_wrong_codes_warn_even_with_pyhaps_own_lockout():
+    """pyhap 5.2 refuses pair-setup for 60 s after five wrong codes. A refused
+    attempt reaches no verifier and is not counted, but our count outlives the
+    pause: the tenth wrong code still changes the setup code."""
+    from pyhap import accessory_driver
+    from pyhap.hap_handler import HAP_TLV_TAGS as T
+    tripped = []
+    d = _driver(failures=tripped.append)
+    d.state.clients = 0
+    handler = _pair_handler(d)
+    lockout = getattr(accessory_driver, "MAX_FAILED_PAIRING_ATTEMPTS", None)
+
+    for attempt in range(1, hk.MAX_PAIR_FAILURES + 1):
+        assert tripped == []
+        reply, _key, _proof = _pair_setup(handler, b"999-99-999")
+        assert reply[T.SEQUENCE_NUM] == b"\x04" and T.ERROR_CODE in reply
+        if lockout and attempt % lockout == 0:
+            assert d.pairing_locked_out
+            before = d._pair_failures
+            reply, _key, _proof = _pair_setup(handler, d.state.pincode)
+            assert reply[T.SEQUENCE_NUM] == b"\x02" and T.ERROR_CODE in reply
+            assert d._pair_failures == before, "refused: neither counted nor reset"
+            d._pairing_lockout_until = 0.0          # a minute later
+    assert tripped == [hk.MAX_PAIR_FAILURES]
+
+
+def test_the_driver_is_built_with_the_installed_pyhap(tmp_path):
+    """pyhap 5.0's __init__ assigns srp_verifier, 5.2's the attribute under it:
+    both go through ours."""
+    loop = asyncio.new_event_loop()
+    try:
+        d = hk._Driver(on_pairing_change=lambda _p: None, loop=loop, address="127.0.0.1",
+                       port=0, persist_file=str(tmp_path / "x.state"),
+                       pincode=b"111-22-333", async_zeroconf_instance=object())
+        d.setup_srp_verifier()
+        assert isinstance(d.srp_verifier, hk._CountingVerifier)
+    finally:
+        loop.close()
 
 
 def test_too_many_wrong_codes_rotate_it_and_warn(tmp_path, notes, caplog):

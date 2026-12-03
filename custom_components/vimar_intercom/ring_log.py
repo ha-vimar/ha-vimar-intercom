@@ -96,7 +96,7 @@ def read_ring_log(folder: str) -> list[dict]:
     try:
         with open(os.path.join(folder, RING_LOG), encoding="utf-8") as fh:
             rings = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep
         return []
     return [r for r in rings if isinstance(r, dict)] if isinstance(rings, list) else []
 

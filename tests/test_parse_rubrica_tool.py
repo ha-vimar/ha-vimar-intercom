@@ -125,6 +125,23 @@ def test_uri_characters_in_the_path_are_not_read_as_uri_syntax(tmp_path, folder)
         con.close()
 
 
+def test_a_unc_path_opens(tmp_path):
+    """'//server/share/x.db' needs an empty URI authority in front, or SQLite reads the
+    server as the authority and refuses it. The alias is a UNC path on Windows (the
+    drive's admin share on localhost), '//' + path on POSIX."""
+    path = tmp_path / "rubrica.db"
+    _make_db(path)
+    p = str(path.resolve()).replace("\\", "/")
+    alias = f"//localhost/{p[0]}${p[2:]}" if sys.platform == "win32" else "/" + p
+    if not Path(alias).exists():
+        pytest.skip("no UNC alias for the test folder (admin share disabled?)")
+    con = pr._connect_ro(alias)
+    try:
+        assert pr.extract_system(con)["MAGIC_APT_INTERCOM"] == "55001"
+    finally:
+        con.close()
+
+
 def test_a_missing_file_stops_with_a_message(tmp_path):
     with pytest.raises(SystemExit, match="File non trovato"):
         pr._connect_ro(str(tmp_path / "missing.db"))

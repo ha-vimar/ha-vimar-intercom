@@ -31,8 +31,12 @@ def _connect_ro(path: str) -> sqlite3.Connection:
         raise RubricaImportError(f"File not found: {path}")
     con = None
     try:
-        # quote(): '#', '?' and '%' in a file name are not URI syntax for SQLite
-        con = sqlite3.connect(f"file:{quote(p.as_posix(), safe='/:')}?mode=ro", uri=True)
+        # quote(): '#', '?' and '%' in a file name are not URI syntax for SQLite.
+        # A UNC path (//server/share) needs an empty authority ("file://") in front,
+        # or SQLite reads the server as the URI authority and refuses it.
+        posix = p.as_posix()
+        scheme = "file://" if posix.startswith("//") else "file:"
+        con = sqlite3.connect(f"{scheme}{quote(posix, safe='/:')}?mode=ro", uri=True)
         con.execute("SELECT 1")  # verifica che sia davvero un database SQLite leggibile
     except sqlite3.Error as exc:
         if con is not None:

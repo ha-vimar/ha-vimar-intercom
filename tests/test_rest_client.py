@@ -74,6 +74,21 @@ def test_status_non_json_o_non_array_alza_resterror(spazzatura):
         rc.parse_status(spazzatura)
 
 
+NESTED = "[" * 100_000  # JSON nested past the recursion limit: json.loads raises RecursionError
+
+
+def test_json_nested_too_deep_is_a_resterror_not_a_recursionerror():
+    with pytest.raises(rc.RestError):
+        rc.parse_status(NESTED)
+    with pytest.raises(rc.RestError):
+        rc.parse_nicknames(NESTED)
+
+
+def test_nicks_reply_nested_too_deep_does_not_raise():
+    # The docstring promises it never raises: the RecursionError got through.
+    assert rc.parse_nicks_reply("GET_NICKS_REPLY;" + NESTED) == []
+
+
 # ─── parse_nicknames e find_picg ─────────────────────────────────────────────
 
 # Risposta reale di get_info.php?action=nickname, identica a quella che arriva

@@ -234,6 +234,33 @@ def test_invalid_json_is_ignored(views, monkeypatch):
     assert _action(views, monkeypatch, ViewHub(), _msg("text", "{not json")) == []
 
 
+@pytest.mark.parametrize("text", ["[]", '"status"', "5", "null"])
+def test_json_that_is_not_an_object_is_ignored_too(views, monkeypatch, text):
+    # Valid JSON but not an object: data.get() raised AttributeError, the
+    # socket loop caught it and dropped the client, and the status after it
+    # was never read.
+    got = _action(views, monkeypatch, ViewHub(), _msg("text", text), {"action": "status"})
+    assert [m["type"] for m in got] == ["state"]
+
+
+def test_json_nested_too_deep_is_ignored_too(views, monkeypatch):
+    # json.loads raises RecursionError (not a ValueError) on "[[[[…": it left
+    # _handle_text, the socket loop caught it and dropped the client, and the
+    # status after it was never read.
+    got = _action(views, monkeypatch, ViewHub(), _msg("text", "[" * 100_000), {"action": "status"})
+    assert [m["type"] for m in got] == ["state"]
+
+
+@pytest.mark.parametrize("action", [["status"], {"a": 1}])
+@pytest.mark.parametrize("admin", [True, False])
+def test_an_action_that_cannot_be_hashed_is_ignored(views, monkeypatch, action, admin):
+    # "action": [...] made `action in ADMIN_WS_ACTIONS` (a set) raise TypeError
+    # outside the action's try: the socket loop caught it and dropped the client,
+    # and the status after it was never read.
+    got = _action(views, monkeypatch, ViewHub(), {"action": action}, {"action": "status"}, admin=admin)
+    assert [m["type"] for m in got] == ["state"]
+
+
 @pytest.mark.parametrize("action", sorted(["command", "probe", "scan", "register", "reconnect"]))
 def test_admin_actions_are_refused_to_other_users(views, monkeypatch, action):
     hub = ViewHub()

@@ -48,6 +48,14 @@ def test_a_malformed_actuator_list_is_refused_with_a_reason(of, raw, key, detail
     assert err.value.key == key and err.value.detail.startswith(detail)
 
 
+def test_an_actuator_list_nested_too_deep_is_bad_json(of):
+    """json.loads raises RecursionError, not ValueError, on deep nesting: the form
+    must still show its own error, not a generic failure of the options step."""
+    with pytest.raises(of.ActuatorsError) as err:
+        of._parse_actuators("[" * 100_000)
+    assert err.value.key == "actuators_bad_json"
+
+
 def test_an_empty_actuator_field_means_no_buttons(of):
     assert of._parse_actuators("  ") == []
 

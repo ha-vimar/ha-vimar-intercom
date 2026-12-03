@@ -222,7 +222,7 @@ def parse_status(raw: bytes | str) -> dict[str, Any]:
     """
     try:
         items = json.loads(raw)
-    except (ValueError, TypeError) as err:
+    except (ValueError, TypeError, RecursionError) as err:  # RecursionError: nested too deep
         raise RestError(f"not a JSON answer: {err}") from err
     if not isinstance(items, list):
         raise RestError("unexpected answer: a JSON array was expected")
@@ -242,7 +242,7 @@ def parse_nicknames(raw: bytes | str) -> list[dict[str, str]]:
     """La lista di `action=nickname`, ripulita dalle voci malformate."""
     try:
         items = json.loads(raw)
-    except (ValueError, TypeError) as err:
+    except (ValueError, TypeError, RecursionError) as err:  # RecursionError: nested too deep
         raise RestError(f"not a JSON answer: {err}") from err
     if not isinstance(items, list):
         raise RestError("unexpected answer: a JSON array was expected")

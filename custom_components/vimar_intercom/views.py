@@ -214,10 +214,14 @@ class VimarAudioWSView(HomeAssistantView):
     async def _handle_text(self, ws: web.WebSocketResponse, text: str, is_admin: bool):
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):  # RecursionError: nested too deep
+            return
+        if not isinstance(data, dict):  # "[]", "5": ignored like invalid JSON
             return
 
         action = data.get("action")
+        if not isinstance(action, str):  # [..] or {..} cannot even be looked up in a set
+            action = None
         _LOGGER.debug("WS action received: %s (data=%s)", action, data)
         if action in ADMIN_WS_ACTIONS and not is_admin:
             # SIP MESSAGE arbitrari, scansioni e registrazione: roba da amministratore.

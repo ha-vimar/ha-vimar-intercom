@@ -58,8 +58,12 @@ def _connect_ro(path: str) -> sqlite3.Connection:
     p = Path(path)
     if not p.exists():
         sys.exit(f"File non trovato: {path}")
-    # quote(): '#', '?' and '%' in a path are not URI syntax for SQLite
-    con = sqlite3.connect(f"file:{quote(p.as_posix(), safe='/:')}?mode=ro", uri=True)
+    # quote(): '#', '?' and '%' in a path are not URI syntax for SQLite.
+    # A UNC path (//server/share) needs an empty authority ("file://") in front,
+    # or SQLite reads the server as the URI authority and refuses it.
+    posix = p.as_posix()
+    scheme = "file://" if posix.startswith("//") else "file:"
+    con = sqlite3.connect(f"{scheme}{quote(posix, safe='/:')}?mode=ro", uri=True)
     try:
         # connect() is lazy: read the schema now, so a wrong file gets a message, not a traceback
         con.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()

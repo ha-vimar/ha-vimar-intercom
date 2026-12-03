@@ -15,6 +15,15 @@ from . import runtime as R
 _LOGGER = logging.getLogger(__name__)
 
 
+# RFC 3261 7.3.3 (and the RFCs that added a short form): a UA must accept both names.
+_COMPACT_HEADERS = {
+    "a": "accept-contact", "b": "referred-by", "c": "content-type", "e": "content-encoding",
+    "f": "from", "i": "call-id", "k": "supported", "l": "content-length", "m": "contact",
+    "o": "event", "r": "refer-to", "s": "subject", "t": "to", "u": "allow-events",
+    "v": "via", "x": "session-expires",
+}
+
+
 def _parse(msg):
     parts = msg.split("\r\n\r\n", 1)
     body = parts[1] if len(parts) > 1 else ""
@@ -37,6 +46,7 @@ def _parse(msg):
         if ":" in line:
             k, v = line.split(":", 1)
             key = k.strip().lower()
+            key = _COMPACT_HEADERS.get(key, key)
             if key == "via":
                 via_list.append(v.strip())
             elif key == "record-route":
@@ -147,10 +157,13 @@ def _host_of(uri_or_via: str) -> str:
     """L'host di un URI SIP («sip:55001@192.168.0.5:5060;x») o di un Via
     («SIP/2.0/UDP 192.168.0.5:5060;branch=…»)."""
     s = uri_or_via.split(";")[0].strip()
-    s = s.rsplit("@", 1)[-1].split()[-1]
+    words = s.rsplit("@", 1)[-1].split()
+    s = words[-1] if words else ""  # an empty Via ("Via: ") has no host
     # Without a user part (`sip:192.168.0.5:5060`) the scheme is still in front of the host.
     if s.lower().startswith(("sip:", "sips:")):
         s = s.split(":", 1)[1]
+    if s.startswith("["):  # IPv6 reference ("[fe80::1]:5060"): the address inside the brackets
+        return s[1:].split("]", 1)[0]
     return s.rsplit(":", 1)[0] if s.count(":") == 1 else s
 
 

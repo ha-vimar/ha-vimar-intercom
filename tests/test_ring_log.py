@@ -46,6 +46,12 @@ def test_registro_rotto_riparte_vuoto(tmp_path):
     assert rl.read_ring_log(str(tmp_path)) == []
 
 
+def test_a_log_nested_too_deep_reads_as_empty(tmp_path):
+    # json.load raises RecursionError, not ValueError: the broken log stopped the read.
+    (tmp_path / rl.RING_LOG).write_text("[" * 100_000)
+    assert rl.read_ring_log(str(tmp_path)) == []
+
+
 def test_registro_con_voci_non_oggetti(tmp_path):
     """squillo.json scritto a mano o da altro: niente 500 all'endpoint né squilli persi."""
     (tmp_path / rl.RING_LOG).write_text('[1, "x", null, {"time": "a", "photo": 5}]')

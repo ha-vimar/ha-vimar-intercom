@@ -130,7 +130,7 @@ def _parse_actuators(raw: str) -> list[dict]:
         return []
     try:
         data = json.loads(raw)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:  # RecursionError: nested too deep
         raise ActuatorsError("actuators_bad_json", str(exc)) from exc
     if not isinstance(data, list):
         raise ActuatorsError("actuators_not_list")

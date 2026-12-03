@@ -1176,6 +1176,17 @@ def test_the_code_file_is_private_and_replaced_whole(tmp_path, assert_private_mo
     assert sorted(p.name for p in tmp_path.iterdir()) == ["x.homekit.pin"], "no temp file left"
 
 
+@pytest.mark.parametrize("content", ["[]", "5", '"123-45-678"', "[" * 100_000],
+                         ids=["list", "number", "string", "nested"])
+def test_a_code_file_that_is_not_an_object_gets_a_new_code(tmp_path, content):
+    """Valid JSON that is not an object raised TypeError (and deep nesting
+    RecursionError) instead of making a new code like a broken file does."""
+    path = tmp_path / "x.homekit.pin"
+    path.write_text(content)
+    pin = hk._load_or_create_pin(str(path))
+    assert isinstance(pin, str) and hk._load_or_create_pin(str(path)) == pin
+
+
 def test_a_code_that_cannot_be_saved_is_logged(tmp_path, caplog):
     hass = FakeHass(tmp_path)
     asyncio.run(hk._store_pin(hass, str(tmp_path / "missing" / "x.pin"), "123-45-678"))

@@ -93,6 +93,27 @@ def test_via_block_of_a_header_dict_built_by_hand():
     assert sip._via_block({}) == "Via: \r\n"
 
 
+def test_compact_header_names_read_as_their_long_form():
+    """RFC 3261 7.3.3: a UA must accept the short header names. A BYE with `v:` used to be
+    answered with an empty Via, which the peer drops."""
+    _, hdrs, *_ = sip._parse(
+        "BYE sip:12345@192.168.0.10 SIP/2.0\r\n"
+        "v: SIP/2.0/UDP 192.168.0.7:5060;branch=z9hG4bKa\r\n"
+        "V: SIP/2.0/UDP 192.168.0.8:5060;branch=z9hG4bKb\r\n"
+        "f: <sip:55002@192.168.0.7>;tag=t1\r\n"
+        "t: <sip:12345@192.168.0.10>;tag=t2\r\n"
+        "i: cid-compact\r\n"
+        "m: <sip:55002@192.168.0.7:5060>\r\n"
+        "c: text/plain\r\n"
+        "l: 0\r\n\r\n")
+    assert sip._via_block(hdrs) == ("Via: SIP/2.0/UDP 192.168.0.7:5060;branch=z9hG4bKa\r\n"
+                                    "Via: SIP/2.0/UDP 192.168.0.8:5060;branch=z9hG4bKb\r\n")
+    assert sip._call_id(hdrs) == "cid-compact"
+    assert sip._tag(hdrs["from"]) == "t1" and sip._tag(hdrs["to"]) == "t2"
+    assert hdrs["_contact_all"] == ["<sip:55002@192.168.0.7:5060>"]
+    assert hdrs["content-type"] == "text/plain" and hdrs["content-length"] == "0"
+
+
 def test_angle_uri_with_and_without_brackets():
     assert sip._angle_uri('"Targa" <sip:55001@192.168.0.5:5060;transport=udp>;tag=1') == \
         "sip:55001@192.168.0.5:5060;transport=udp"

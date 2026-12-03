@@ -6,6 +6,17 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.32] - 2026-12-03
+
+### Bug fixes
+
+- A malformed message from the network or a broken file no longer drops the card's audio connection or stops the SIP reader ([#244](https://github.com/ha-vimar/ha-vimar-intercom/pull/244))
+- The phonebook import opens a rubrica.db on a network share (UNC path) ([#244](https://github.com/ha-vimar/ha-vimar-intercom/pull/244))
+
+### Other changes
+
+- Robustness fixes for malformed SIP headers, JSON nested too deep and broken HomeKit setup-code files, with tests ([#244](https://github.com/ha-vimar/ha-vimar-intercom/pull/244))
+
 ## [1.0.31] - 2026-12-02
 
 > **⚠ Before you update**

@@ -36,10 +36,10 @@ async def wait_frame(timeout: float = 6, after: int = 0) -> bytes | None:
     """L'ultimo JPEG, aspettando finché non ce n'è uno oltre i primi `after` (0: il
     primo che arriva). La targa manda un IDR ogni ~3 s e il primo può perdersi
     (sotto il timeout di HA, 10 s)."""
-    for _ in range(int(timeout / 0.1)):
+    for _ in range(max(1, int(timeout / 0.02))):
         if frames > after or not _grabber or _grabber.done():  # ffmpeg morto: inutile aspettare
             break
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
     return last_jpeg
 
 
@@ -317,7 +317,13 @@ async def _grab(q: asyncio.Queue) -> None:
     async def feed():
         try:
             while True:
-                proc.stdin.write(_SC + await q.get())
+                nal = await q.get()
+                proc.stdin.write(_SC + nal)
+                if nal and (nal[0] & 0x1F) == 5:
+                    # Append an H.264 Access Unit Delimiter right after each IDR
+                    # so ffmpeg's h264_parser flushes the IDR into mjpeg at once
+                    # (~42 ms) instead of holding it 40-67 ms for P-frame #1.
+                    proc.stdin.write(_SC + b"\x09\xf0")
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass

@@ -57,6 +57,12 @@ def video_ready(hub) -> bool:
     return bool(hub.video_active and vp and vp.pkt_count > 0)
 
 
+def video_negotiated(hub) -> bool:
+    """The current call or ring preview negotiated a video stream in SDP, even
+    if the panel's first video RTP packet has not arrived yet."""
+    return bool(hub.video_active and getattr(media.video_proto, "remote_addr", None))
+
+
 def parameter_sets(panel_uri: str | None = None) -> tuple[bytes | None, bytes | None]:
     # Only the calling panel's own parameters: on a plant with several panels
     # another panel's SPS/PPS would garble the first frames. A panel never
@@ -436,8 +442,22 @@ class AudioTap:
         now = time.monotonic()
         if now - self._last_audio < self.FILL_AFTER:
             return
-        ts = self._now_ts(now)
-        self._emit(self._SILENCE, ts, now)
+        if self._last_at is None:
+            ts = self._last_ts
+            grid_at = now
+        else:
+            # Advance on the 20 ms slot grid instead of resetting _last_at to
+            # jittered wall time with max(1, round(...)): a >10 ms scheduling
+            # hiccup followed by an on-time tick previously ratcheted the
+            # silence clock forward by +20 ms per event (~+120 ms over 17.5 s).
+            slots = round((now - self._last_at) / _SLOT)
+            if slots < 1:
+                return
+            ts = (self._last_ts + slots * 160) & _MASK32
+            grid_at = self._last_at + slots * _SLOT
+            if abs(now - grid_at) > 0.2:
+                grid_at = now
+        self._emit(self._SILENCE, ts, grid_at)
         self._fill_end = (ts + len(self._SILENCE)) & _MASK32
         self._fill_seq_end = self._next_seq
         self._filled_since_audio = True

@@ -420,8 +420,16 @@ def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monke
     x264 = args[args.index("-x264-params") + 1]
     assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
     vf = args[args.index("-vf") + 1]
-    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.95/20)'" in vf
+    assert (
+        "select='if(eq(n,0)+lt(t,ld(0)-1),st(0,t+1/20)*0+1,"
+        "if(gte(t,ld(0)-0.5/20),st(0,max(t,ld(0))+1/20)*0+1,0))'"
+    ) in vf
     assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
+    mjpeg_i = args.index("mjpeg")
+    mjpeg_tail = args[mjpeg_i:]
+    assert "-strict" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-strict") + 1] == "unofficial"
+    assert "-threads" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-threads") + 1] == "1"
+    assert "-flush_packets" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-flush_packets") + 1] == "1"
 
 
 def test_transcoder_normalizes_pt_and_ssrc_and_shifts_prefix_seq():

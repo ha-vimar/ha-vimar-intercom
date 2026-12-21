@@ -130,13 +130,17 @@ class FakeTranscoder:
     instances: list = []
     gate: asyncio.Event | None = None
 
-    def __init__(self, *_a, max_bitrate=300, max_width=640, max_height=480, max_fps=15):
+    def __init__(
+        self, *_a, max_bitrate=300, max_width=640, max_height=480, max_fps=15, fixed_canvas=False,
+    ):
         self.video_proto = None
         self.stopped = False
         self.max_bitrate = max_bitrate
         self.max_width = max_width
         self.max_height = max_height
         self.max_fps = max_fps
+        self.fixed_canvas = fixed_canvas
+        self.on_exit = None
         self.sinks: list = []
         self.gop = type("G", (), {"has_keyframe": True, "packets": []})()
         FakeTranscoder.instances.append(self)

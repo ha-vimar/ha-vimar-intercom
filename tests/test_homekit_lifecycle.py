@@ -2685,3 +2685,181 @@ def test_tmmbr_during_in_flight_transcoder_lock_defers_instead_of_competing(tran
         await a.stop_stream(info)
 
     asyncio.run(scenario())
+
+
+async def _drain_tasks(a) -> None:
+    while a._tasks:
+        await asyncio.gather(*list(a._tasks))
+        await asyncio.sleep(0)
+
+
+def test_dual_ring_prewarm_promotes_cellular_standby_and_retires_lan_encoder(
+    transcoding, acc, monkeypatch,
+):
+    """During an incoming ring, _prewarm warms both the 300k LAN encoder and a
+    132k (480x360) cellular standby. When a remote 4G/5G Home Hub opens at 132k,
+    the warm standby is promoted directly (no 3rd ffmpeg spawn) and the unused
+    300k encoder retires in the background."""
+    a, _procs, gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    a._hub.in_call = False
+    a._answer_on_open = True
+    ringing = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.ring()
+        await _drain_tasks(a)
+        assert len(FakeTranscoder.instances) == 2
+        lan_tc, cell_tc = FakeTranscoder.instances
+        assert (lan_tc.max_bitrate, lan_tc.max_width, lan_tc.max_height, lan_tc.fixed_canvas) == (
+            300, 640, 480, True,
+        )
+        assert (cell_tc.max_bitrate, cell_tc.max_width, cell_tc.max_height, cell_tc.fixed_canvas) == (
+            132, 480, 360, True,
+        )
+        assert a._transcoder is lan_tc and a._standby_transcoder is cell_tc
+
+        # Simulate 4G/5G Home Hub opening on answer_on_open (sip.ringing drops
+        # as 200 OK leaves).
+        ringing[0] = False
+        assert await a.start_stream(info, {
+            "width": 640, "height": 360, "fps": 30, "v_max_bitrate": 132,
+        })
+        assert len(FakeTranscoder.instances) == 2, "promoted standby instead of spawning 3rd encoder"
+        assert a._transcoder is cell_tc and a._standby_transcoder is None
+        assert lan_tc.feed not in a.sinks
+        await _drain_tasks(a)
+        assert lan_tc.stopped is True and cell_tc.stopped is False
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
+def test_lan_view_reuses_primary_and_retires_unused_cellular_standby(
+    transcoding, acc, monkeypatch,
+):
+    """When a LAN view (299k) answers a dual-prewarmed ring, it reuses the 300k
+    primary immediately and retires the unused 132k standby in the background."""
+    a, _procs, gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    a._hub.in_call = False
+    monkeypatch.setattr(hk.sip, "ringing", lambda: True)
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.ring()
+        await _drain_tasks(a)
+        lan_tc, cell_tc = FakeTranscoder.instances
+        assert a._transcoder is lan_tc and a._standby_transcoder is cell_tc
+
+        assert await a.start_stream(info, {
+            "width": 1280, "height": 720, "fps": 30, "v_max_bitrate": 299,
+        })
+        assert len(FakeTranscoder.instances) == 2
+        assert a._transcoder is lan_tc and a._standby_transcoder is None
+        assert cell_tc.feed not in a.sinks
+        await _drain_tasks(a)
+        assert cell_tc.stopped is True and lan_tc.stopped is False
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
+def test_standby_ring_lifecycle_cleanup_and_fixed_canvas_boundaries(
+    transcoding, acc, monkeypatch,
+):
+    """Covers standby shutdown on ring end, mid-start abort, unexpected standby
+    exit, standby keyframe timeout fallback (preserving fixed_canvas=True on an
+    answered ring), and outgoing calls keeping fixed_canvas=False."""
+    a, _procs, gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    a._hub.in_call = False
+    ringing = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 0.04)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+
+        # 1. Unanswered ring ends -> both primary and standby stop cleanly.
+        a.ring()
+        await _drain_tasks(a)
+        lan1, cell1 = FakeTranscoder.instances[-2:]
+        a.on_video_ended()
+        await _drain_tasks(a)
+        assert lan1.stopped and cell1.stopped
+        assert a._transcoder is None and a._standby_transcoder is None
+
+        # 2. Unexpected standby exit cleans only standby without disturbing primary.
+        a.ring()
+        await _drain_tasks(a)
+        lan2, cell2 = FakeTranscoder.instances[-2:]
+        a._on_transcoder_exit(cell2)
+        await _drain_tasks(a)
+        assert cell2.stopped and not lan2.stopped and a._transcoder is lan2
+        assert a._standby_transcoder is None
+
+        # 3. Calling _prewarm_standby while already having one is a no-op;
+        #    if ring ends mid-start, standby detaches and stops instead of leaking.
+        await a._prewarm_standby(a._call_gen)
+        standby_ok = a._standby_transcoder
+        assert standby_ok is not None
+        before = len(FakeTranscoder.instances)
+        await a._prewarm_standby(a._call_gen)
+        assert len(FakeTranscoder.instances) == before
+
+        # 4. Standby with no keyframe times out on promotion, stops cleanly, and
+        #    spawns a fresh 132k encoder with fixed_canvas=True even after
+        #    sip.ringing() became False (ring_gen == call_gen).
+        standby_ok.gop.has_keyframe = False
+        standby_ok.begun = False
+        ringing[0] = False
+        got = await a._ensure_transcoder(target={"max_bitrate": 132, "max_width": 480, "max_height": 360, "max_fps": 15})
+        await _drain_tasks(a)
+        assert standby_ok.stopped is True
+        assert got is a._transcoder and got.fixed_canvas is True and got.max_bitrate == 132
+
+        # 5. Mid-start cancellation and mid-start generation bump both stop standby.
+        a.on_video_ended()
+        await _drain_tasks(a)
+        ringing[0] = True
+        a._call_gen += 1
+        FakeTranscoder.gate = asyncio.Event()
+        mid = asyncio.create_task(a._prewarm_standby(a._call_gen))
+        await asyncio.sleep(0.01)
+        a._call_gen += 1
+        FakeTranscoder.gate.set()
+        await mid
+        assert FakeTranscoder.instances[-1].stopped is True and a._standby_transcoder is None
+
+        FakeTranscoder.gate = asyncio.Event()
+        mid2 = asyncio.create_task(a._prewarm_standby(a._call_gen))
+        await asyncio.sleep(0.01)
+        mid2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await mid2
+        FakeTranscoder.gate = None
+        assert FakeTranscoder.instances[-1].stopped is True
+
+        # 6. Outgoing call (after on_video_ended bumped call_gen, not ringing)
+        #    keeps fixed_canvas=False so 320x240 is never upscaled.
+        ringing[0] = False
+        a.on_video_ended()
+        await _drain_tasks(a)
+        out_tc = await a._ensure_transcoder(target={"max_bitrate": 299, "max_width": 640, "max_height": 480, "max_fps": 15})
+        assert out_tc is not None and out_tc.fixed_canvas is False
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())

@@ -50,8 +50,15 @@ from .homekit_audio import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# One keyframe per second: the worst case after a loss is one second, not three.
+# One keyframe per second in steady state: the worst case after a loss is one
+# second, not three. During the first two seconds of a new encoder, halve the
+# interval to 0.5 s so an early FIR or relay loss during initial 4G/5G lock-in
+# or a post-answer resolution switch recovers within <= 0.5 s (~250 ms average)
+# without reducing steady-state bits/pixel.
 KEYFRAME_SECONDS = 1.0
+KEYFRAME_INITIAL_SECONDS = 0.5
+KEYFRAME_INITIAL_WINDOW = 2.0
+_SPS_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
 # Default panel frame rate hint for the input SDP (the panel SPS carries no VUI
 # timing info; without a=framerate ffmpeg assumes 90000 fps). Output rate
 # control uses a VFR `select` filter with `-fps_mode passthrough` and real RTP
@@ -153,6 +160,110 @@ def _nal_types(packet: bytes) -> list[int]:
     return [t]
 
 
+def _extract_sps(packet: bytes) -> bytes | None:
+    """Return raw H.264 SPS NAL bytes if ``packet`` carries one (single NAL
+    type 7 or inside a STAP-A type 24), else None."""
+    bounds = media.rtp_payload_bounds(packet)
+    if bounds is None:
+        return None
+    payload = packet[bounds[0]:bounds[1]]
+    t = payload[0] & 0x1F
+    if t == 7:
+        return payload
+    if t == 24:
+        i = 1
+        while i + 2 < len(payload):
+            size = int.from_bytes(payload[i:i + 2], "big")
+            if size == 0 or i + 2 + size > len(payload):
+                break
+            nal = payload[i + 2:i + 2 + size]
+            if (nal[0] & 0x1F) == 7:
+                return nal
+            i += 2 + size
+    return None
+
+
+def _sps_dimensions(sps: bytes | None) -> tuple[int, int] | None:
+    """Decode coded luma width and height from an H.264 SPS NAL (ITU-T H.264
+    §7.3.2.1.1), or return None if missing, truncated, or using scaling lists."""
+    if not sps or (sps[0] & 0x1F) != 7 or len(sps) < 4:
+        return None
+    # Strip the 1-byte NAL header and remove emulation-prevention 0x03 bytes.
+    rbsp = bytearray()
+    zeros = 0
+    for byte in sps[1:]:
+        if zeros == 2 and byte == 3:
+            zeros = 0
+            continue
+        rbsp.append(byte)
+        zeros = zeros + 1 if byte == 0 else 0
+    total_bits = len(rbsp) * 8
+    pos = 0
+
+    def read_bits(n: int) -> int:
+        nonlocal pos
+        if pos + n > total_bits:
+            raise ValueError("truncated SPS")
+        val = 0
+        for _ in range(n):
+            val = (val << 1) | ((rbsp[pos >> 3] >> (7 - (pos & 7))) & 1)
+            pos += 1
+        return val
+
+    def read_ue() -> int:
+        leading_zeros = 0
+        while read_bits(1) == 0:
+            leading_zeros += 1
+            if leading_zeros > 31:
+                raise ValueError("invalid exp-golomb")
+        return ((1 << leading_zeros) - 1) + read_bits(leading_zeros) if leading_zeros else 0
+
+    try:
+        profile_idc = read_bits(8)
+        read_bits(16)  # constraint flags + level_idc
+        read_ue()      # seq_parameter_set_id
+        chroma_format_idc = 1
+        if profile_idc in _SPS_HIGH_PROFILES:
+            chroma_format_idc = read_ue()
+            if chroma_format_idc == 3:
+                read_bits(1)  # separate_colour_plane_flag
+            read_ue()         # bit_depth_luma_minus8
+            read_ue()         # bit_depth_chroma_minus8
+            read_bits(1)      # qpprime_y_zero_transform_bypass_flag
+            if read_bits(1):  # seq_scaling_matrix_present_flag
+                return None
+        read_ue()  # log2_max_frame_num_minus4
+        poc_type = read_ue()
+        if poc_type == 0:
+            read_ue()
+        elif poc_type == 1:
+            read_bits(1)
+            read_ue()
+            read_ue()
+            for _ in range(read_ue()):
+                read_ue()
+        read_ue()  # max_num_ref_frames
+        read_bits(1)  # gaps_in_frame_num_value_allowed_flag
+        w_mbs = read_ue() + 1
+        h_map = read_ue() + 1
+        frame_mbs_only = read_bits(1)
+        if not frame_mbs_only:
+            read_bits(1)
+        read_bits(1)  # direct_8x8_inference_flag
+        crop_l = crop_r = crop_t = crop_b = 0
+        if read_bits(1):  # frame_cropping_flag
+            crop_l, crop_r, crop_t, crop_b = read_ue(), read_ue(), read_ue(), read_ue()
+    except ValueError:
+        return None
+    sub_w = 2 if chroma_format_idc in (1, 2) else 1
+    sub_h = 2 if chroma_format_idc == 1 else 1
+    width = w_mbs * 16 - (crop_l + crop_r) * sub_w
+    height = (2 - frame_mbs_only) * h_map * 16 - (crop_t + crop_b) * sub_h * (2 - frame_mbs_only)
+    if 64 <= width <= 4096 and 64 <= height <= 4096:
+        return (width, height)
+    return None
+
+
 class EncodedGop:
     """The last group out of the transcoder, from the SPS on.
 
@@ -212,12 +323,15 @@ class Transcoder:
         max_width: int = DEFAULT_MAX_WIDTH,
         max_height: int = DEFAULT_MAX_HEIGHT,
         max_fps: int = DEFAULT_MAX_FPS,
+        fixed_canvas: bool = False,
     ) -> None:
         self._sps, self._pps = sps, pps
         self.max_bitrate = max(MIN_BITRATE, int(max_bitrate))
         self.max_width = max(160, int(max_width) & ~1)
         self.max_height = max(120, int(max_height) & ~1)
         self.max_fps = max(MIN_FPS, min(MAX_FPS, int(max_fps)))
+        self.fixed_canvas = bool(fixed_canvas)
+        self._last_in_sps: bytes | None = sps
         self._in_port = 0
         self._sdp = ""
         # Normalize inbound panel RTP to PT 96 and keep SSRC/seq/ts continuous
@@ -338,11 +452,34 @@ class Transcoder:
         #   (ffmpeg 8.1's -fpsmax runs CFR and duplicates slow streams; the old
         #   hard-coded :fps=15 overran 25 fps rings by 1.67x to 520-750 kbit/s).
         f = self.max_fps
+        if self.fixed_canvas:
+            # Incoming rings on panels like the Vimar 40517 start at
+            # 720x576 (5:4) during 183 early media and switch to 320x240 (4:3)
+            # ~600 ms after 200 OK. With downscale-only `min(iw,W)` scaling,
+            # libx264 locks on 450x360 SAR 1:1 during 720x576 and then
+            # stretches 320x240 back into 450x360 with SAR 16:15, emitting a
+            # second SPS mid-stream that makes Apple Home Hub send an immediate
+            # FIR and stutter. Padding into a fixed canvas with square pixels
+            # (`setsar=1`) keeps one identical SPS across the switch. Clamping
+            # the canvas to the opening SPS dimensions (when known) avoids
+            # upscaling steady 320x240 panels such as the 40515.
+            dims = _sps_dimensions(self._sps)
+            canvas_w = max(160, min(self.max_width, dims[0]) & ~1) if dims else self.max_width
+            canvas_h = max(120, min(self.max_height, dims[1]) & ~1) if dims else self.max_height
+            scale_vf = (
+                f"scale={canvas_w}:{canvas_h}"
+                ":force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            )
+        else:
+            scale_vf = (
+                f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
+                ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+            )
         video_vf = (
             f"select='if(eq(n,0)+lt(t,ld(0)-1),st(0,t+1/{f})*0+1,"
             f"if(gte(t,ld(0)-0.5/{f}),st(0,max(t,ld(0))+1/{f})*0+1,0))',"
-            f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
-            ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+            f"{scale_vf}"
         )
         self._proc = await asyncio.create_subprocess_exec(
             ffmpeg_binary(), "-hide_banner", "-nostats", "-loglevel", "warning",
@@ -364,7 +501,14 @@ class Transcoder:
             "-profile:v", "baseline", "-pix_fmt", "yuv420p",
             "-fps_mode", "passthrough",
             # Keyframes by time, not by count: the panel frame rate fluctuates.
-            "-force_key_frames", f"expr:gte(t,n_forced*{KEYFRAME_SECONDS})",
+            # Emit at 0.5 s cadence during the first 2 s for fast initial 4G/5G
+            # lock-in and FIR recovery, then settle to 1.0 s steady state.
+            "-force_key_frames",
+            (
+                f"expr:isnan(prev_forced_t)+gte(t,prev_forced_t+"
+                f"if(lt(t,{KEYFRAME_INITIAL_WINDOW:g}),"
+                f"{KEYFRAME_INITIAL_SECONDS:g},{KEYFRAME_SECONDS:g}))"
+            ),
             "-g", str(self.max_fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-b:v", f"{self.max_bitrate}k",
             "-maxrate", f"{self.max_bitrate}k",
@@ -574,10 +718,38 @@ class Transcoder:
 
     def _send(self, packet: bytes) -> None:
         if len(packet) >= 12:
+            raw_seq = struct.unpack_from("!H", packet, 2)[0]
             raw_ssrc = struct.unpack_from("!I", packet, 8)[0]
             prev_ssrc = self._in_rtp.ssrc
             prev_head = self._in_rtp.head
             prev_last = self._in_rtp.last
+            in_sps = _extract_sps(packet)
+            if in_sps is not None:
+                if (
+                    self._ready
+                    and self._last_in_sps is not None
+                    and in_sps != self._last_in_sps
+                    and prev_ssrc is not None
+                    and raw_ssrc == prev_ssrc
+                    and prev_head is not None
+                ):
+                    # When a panel (e.g. Vimar 40517) answers a ring and
+                    # switches resolution on the same SSRC (720x576 -> 320x240),
+                    # it aborts the in-flight frame, leaving a 6-7 packet
+                    # sequence hole right before the new SPS. Closing that hole
+                    # via AvRtp.follow() avoids ffmpeg's 40 ms RTP reorder
+                    # stall, "RTP: missed N packets" warnings, and a concealed
+                    # transition frame, while leaving ordinary same-SPS relay
+                    # losses untouched so reordered packets are still rescued.
+                    expected_raw_seq = (prev_head - self._in_rtp.seq_off) & 0xFFFF
+                    raw_gap = _signed16(raw_seq - expected_raw_seq)
+                    if 1 < raw_gap < 1000:
+                        self._in_rtp.follow(raw_seq)
+                        _LOGGER.debug(
+                            "Transcoder: panel SPS changed across %d-packet seq gap, closing gap",
+                            raw_gap - 1,
+                        )
+                self._last_in_sps = in_sps
             out = self._in_rtp.fix(packet, 96)
             if self._ready:
                 now = time.monotonic()

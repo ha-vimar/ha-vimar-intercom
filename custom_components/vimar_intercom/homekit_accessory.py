@@ -126,6 +126,16 @@ FRAME_KEEP_EVERY = 1.0
 # Minimum interval between TMMBR-triggered transcoder restarts so rapid RTCP
 # bursts from iOS / HomeHub do not thrash ffmpeg.
 RECONFIGURE_MIN_INTERVAL = 3.0
+# Cellular / Home Hub remote views negotiate 132 kbit/s (480x360@15fps via
+# budget_video_target). Warming this tier alongside the 300 kbit/s LAN encoder
+# during incoming rings lets remote 4G/5G answers promote a warm encoder in
+# ~5 ms instead of spawning a second ffmpeg mid-ring (~130 ms).
+CELLULAR_PREWARM_TARGET = {
+    "max_bitrate": 132,
+    "max_width": 480,
+    "max_height": 360,
+    "max_fps": DEFAULT_MAX_FPS,
+}
 
 # Resolutions offered to the phone. The panel sends 320x240 and direct video is
 # copied as is: the list only lets iOS pick something.
@@ -216,6 +226,7 @@ class VimarDoorbell(Camera):
         self._photo_read = False
         self._tasks: set[asyncio.Task] = set()
         self._transcoder: Transcoder | None = None
+        self._standby_transcoder: Transcoder | None = None
         self._transcoder_lock = asyncio.Lock()
         self._last_reconfigure_at = 0.0
         self._tmmbr_pending: asyncio.Task | None = None
@@ -223,6 +234,10 @@ class VimarDoorbell(Camera):
         # video protocol is the same for every call, so this is what tells an
         # encoder of this call from one of the previous visitor.
         self._call_gen = 0
+        # Call generation that started as an incoming ring, so fixed-canvas
+        # scaling stays enabled even after answer_on_open sends 200 OK (~1 ms
+        # before _ensure_transcoder runs, when sip.ringing() is already False).
+        self._ring_gen: int | None = None
         # HomeKit was turned off: nothing new may start.
         self._closed = False
         self.set_info_service(
@@ -294,6 +309,7 @@ class VimarDoorbell(Camera):
                 # reused, even if the end of that call was missed. Not while video
                 # flows: that is this visitor's, and open views read its encoder.
                 self._call_gen += 1
+            self._ring_gen = self._call_gen
         self._char_ring.set_value(0)
         if self._char_ring_switch is not None:
             self._char_ring_switch.set_value(0)
@@ -306,10 +322,103 @@ class VimarDoorbell(Camera):
     async def _prewarm(self) -> None:
         waited = 0.0
         while not hkm.video_ready(self._hub) and waited < 4.0 and not self._closed:
-            await asyncio.sleep(0.05)
-            waited += 0.05
+            await asyncio.sleep(0.02)
+            waited += 0.02
         if hkm.video_ready(self._hub) and not self._closed:
-            await self._ensure_transcoder()
+            gen = self._call_gen
+            tc = await self._ensure_transcoder()
+            if (
+                tc is not None
+                and sip.ringing()
+                and not self._hub.in_call
+                and not self._live_sessions()
+                and not self._closed
+                and gen == self._call_gen
+            ):
+                # Also warm a cellular-tier (132 kbit/s, 480x360) standby
+                # encoder once the 300 kbit/s LAN encoder (and notification
+                # snapshot) is up. Whichever tier answers first takes over with
+                # zero spawn delay and retires the unused encoder in background.
+                self._spawn(self._prewarm_standby(gen))
+
+    def _retire_standby(self) -> None:
+        """Detach and stop any unused cellular ring standby in the background."""
+        standby = getattr(self, "_standby_transcoder", None)
+        if standby is None:
+            return
+        self._standby_transcoder = None
+        hkm.remove_video_sink(standby.feed, standby.video_proto)
+        self._spawn(standby.stop())
+
+    async def _prewarm_standby(self, gen: int) -> None:
+        """Warm a cellular-tier (132 kbit/s, 480x360) ring encoder alongside
+        the 300 kbit/s LAN encoder. Runs outside _transcoder_lock so a LAN view
+        opening immediately is never delayed by standby startup."""
+        if (
+            self._closed
+            or not self._smooth
+            or gen != self._call_gen
+            or not sip.ringing()
+            or self._hub.in_call
+            or self._live_sessions()
+            or not hkm.video_ready(self._hub)
+        ):
+            return
+        existing = getattr(self, "_standby_transcoder", None)
+        if existing and existing.running and existing.generation == gen:
+            return
+        sps, pps = hkm.parameter_sets()
+        standby = Transcoder(
+            sps, pps,
+            max_bitrate=CELLULAR_PREWARM_TARGET["max_bitrate"],
+            max_width=CELLULAR_PREWARM_TARGET["max_width"],
+            max_height=CELLULAR_PREWARM_TARGET["max_height"],
+            max_fps=CELLULAR_PREWARM_TARGET["max_fps"],
+            fixed_canvas=True,
+        )
+        standby.generation = gen
+        standby.on_exit = self._on_transcoder_exit
+
+        def attach() -> None:
+            standby.video_proto = media.video_proto
+            hkm.add_video_sink(standby.feed)
+
+        try:
+            ok = await standby.start(hkm.gop_for_direct_video, on_ready=attach, defer=False)
+        except BaseException:
+            hkm.remove_video_sink(standby.feed, standby.video_proto)
+            await standby.stop()
+            raise
+
+        to_stop: Transcoder | None = None
+        async with self._transcoder_lock:
+            still_needed = (
+                ok
+                and not self._closed
+                and gen == self._call_gen
+                and sip.ringing()
+                and not self._hub.in_call
+                and not self._live_sessions()
+                and (
+                    self._transcoder is None
+                    or not self._transcoder_fits(self._transcoder, CELLULAR_PREWARM_TARGET)
+                )
+            )
+            if not still_needed:
+                hkm.remove_video_sink(standby.feed, standby.video_proto)
+                to_stop = standby
+            else:
+                prev = getattr(self, "_standby_transcoder", None)
+                self._standby_transcoder = standby
+                if prev is not None and prev is not standby:
+                    hkm.remove_video_sink(prev.feed, prev.video_proto)
+                    to_stop = prev
+                _LOGGER.debug(
+                    "HomeKit: standby cellular ring transcoder ready (%dx%d@%dfps %dk)",
+                    standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
+                )
+        if to_stop is not None:
+            await to_stop.stop()
 
     # ── answering ──
 
@@ -487,6 +596,11 @@ class VimarDoorbell(Camera):
                         # Warmed up before the call's video (early): it starts from
                         # the group in sequence order now, as any encoder does.
                         tc.begin()
+                    if not early and session_info is not None:
+                        # A live view attached to the primary encoder (e.g. LAN
+                        # 299k): retire any unused cellular ring standby so it
+                        # stops consuming CPU for the rest of the call.
+                        self._retire_standby()
                     return tc
                 # Running for this call, but exceeds the newly negotiated /
                 # TMMBR target (e.g. a 132k cellular view opened after a 300k
@@ -508,6 +622,57 @@ class VimarDoorbell(Camera):
                 # The call is over, or the view is: return None so closed or
                 # stopping callers never inherit an encoder.
                 return None
+            # Promote the warm cellular ring standby when it already satisfies
+            # the negotiated target, avoiding a fresh ~130 ms ffmpeg spawn on
+            # 4G/5G ring answers while retiring the unused 300k encoder in the
+            # background.
+            standby = getattr(self, "_standby_transcoder", None)
+            if (
+                not early
+                and standby is not None
+                and standby.running
+                and standby.generation == gen
+                and self._transcoder_fits(
+                    standby, effective, allow_upscale=allow_upscale, exact_bounds=exact_bounds
+                )
+            ):
+                self._standby_transcoder = None
+                try:
+                    if not standby.begun:
+                        standby.begin()
+                    waited = 0.0
+                    while (
+                        not standby.gop.has_keyframe
+                        and standby.running
+                        and gen == self._call_gen
+                        and not self._closed
+                        and waited < KEYFRAME_WAIT
+                    ):
+                        await asyncio.sleep(0.01)
+                        waited += 0.01
+                except BaseException:
+                    hkm.remove_video_sink(standby.feed, standby.video_proto)
+                    await standby.stop()
+                    raise
+                if (
+                    standby.running
+                    and standby.gop.has_keyframe
+                    and gen == self._call_gen
+                    and not self._closed
+                ):
+                    self._transcoder = standby
+                    if old_same_call is not None:
+                        self._migrate_transcoder_sinks(old_same_call, standby)
+                        hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
+                        self._spawn(old_same_call.stop())
+                        await asyncio.sleep(0)
+                    _LOGGER.info(
+                        "HomeKit: promoted warm standby transcoder (%dx%d@%dfps %dk)",
+                        standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
+                    )
+                    return standby
+                hkm.remove_video_sink(standby.feed, standby.video_proto)
+                self._spawn(standby.stop())
             # Early, the call has not set its panel yet: the parameters of the
             # panel the view calls. Without them the encoder would miss the
             # first keyframe (seen right after a restart: picture at 3.6 s),
@@ -515,12 +680,20 @@ class VimarDoorbell(Camera):
             sps, pps = hkm.parameter_sets(R.INTERCOM) if early else hkm.parameter_sets()
             if early and not (sps and pps):
                 return None
+            # Incoming rings lock a fixed square-SAR canvas so panels that
+            # switch aspect/resolution after 200 OK (e.g. 40517 720x576 ->
+            # 320x240) keep a single SPS without triggering a Home Hub FIR.
+            # Outgoing views stay downscale-only so 320x240 is never upscaled.
+            fixed_canvas = not early and (
+                getattr(self, "_ring_gen", None) == gen or bool(sip.ringing())
+            )
             tc = Transcoder(
                 sps, pps,
                 max_bitrate=effective["max_bitrate"],
                 max_width=effective["max_width"],
                 max_height=effective["max_height"],
                 max_fps=effective["max_fps"],
+                fixed_canvas=fixed_canvas,
             )
             tc.generation = gen
             tc.on_exit = self._on_transcoder_exit
@@ -566,6 +739,8 @@ class VimarDoorbell(Camera):
                     _LOGGER.warning("HomeKit: re-encoding did not start, using direct video")
                 return None
             self._transcoder = tc
+            if not early and (session_info is not None or old_same_call is not None):
+                self._retire_standby()
             if old_same_call is not None:
                 self._migrate_transcoder_sinks(old_same_call, tc)
                 # Detach the old encoder synchronously so panel packets stop
@@ -581,6 +756,11 @@ class VimarDoorbell(Camera):
     def _on_transcoder_exit(self, tc: Transcoder) -> None:
         """Unexpected mid-call transcoder exit: fall attached views back to
         direct panel video instead of leaving them frozen while audio plays."""
+        if tc is getattr(self, "_standby_transcoder", None):
+            self._standby_transcoder = None
+            hkm.remove_video_sink(tc.feed, tc.video_proto)
+            self._spawn(tc.stop())
+            return
         if tc is not self._transcoder or self._closed:
             return
         _LOGGER.warning("HomeKit: shared video transcoder exited mid-call, falling back to direct video")
@@ -699,9 +879,15 @@ class VimarDoorbell(Camera):
     async def _stop_transcoder(self) -> None:
         async with self._transcoder_lock:
             tc, self._transcoder = self._transcoder, None
+            standby = getattr(self, "_standby_transcoder", None)
+            self._standby_transcoder = None
             if tc:
                 hkm.remove_video_sink(tc.feed, tc.video_proto)
-                await tc.stop()
+            if standby:
+                hkm.remove_video_sink(standby.feed, standby.video_proto)
+            to_stop = [t for t in (tc, standby) if t is not None]
+            if to_stop:
+                await asyncio.gather(*(t.stop() for t in to_stop))
 
     # ── gate ──
 

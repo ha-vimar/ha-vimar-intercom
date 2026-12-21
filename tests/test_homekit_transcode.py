@@ -784,3 +784,178 @@ def test_transcoder_stall_and_delayed_burst_does_not_shift_clock(monkeypatch, ca
     assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 150 * 3600
     assert "clock jumped by" not in caplog.text
 
+
+def _pack_bits(*fields: tuple[int, int]) -> bytes:
+    """Pack (value, bit_width) tuples big-endian into bytes (for synthetic SPS)."""
+    bits = "".join(f"{val:0{width}b}" for val, width in fields)
+    pad = (-len(bits)) % 8
+    bits += "0" * pad
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+
+
+def _ue_bits(val: int) -> tuple[int, int]:
+    """Encode an unsigned Exp-Golomb code as (int_value, bit_width)."""
+    n = val + 1
+    k = n.bit_length() - 1
+    return (n, 2 * k + 1)
+
+
+def test_extract_sps_and_sps_dimensions():
+    """_extract_sps pulls raw SPS bytes from single-NAL and STAP-A packets, and
+    _sps_dimensions decodes real H.264 SPS dimensions (including cropping and
+    emulation prevention) while rejecting truncated or scaling-matrix SPSs."""
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+    sps_480 = bytes.fromhex("6742c015d901e0bfe5c044000003000400000300783c58b920")
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_1080 = bytes.fromhex("6742c028d900780227e5c044000003000400000300783c60c920")
+
+    assert tc._extract_sps(rtp(sps_720)) == sps_720
+    stap = rtp(
+        b"\x78"
+        + len(b"\x68\xce").to_bytes(2, "big") + b"\x68\xce"
+        + len(sps_320).to_bytes(2, "big") + sps_320
+    )
+    assert tc._extract_sps(stap) == sps_320
+    assert tc._extract_sps(rtp(b"\x78\x00\x02\x68\xce")) is None
+    assert tc._extract_sps(rtp(b"\x78\x00\x00")) is None
+    assert tc._extract_sps(P_FRAME) is None
+    assert tc._extract_sps(rtp(b"")) is None
+
+    assert tc._sps_dimensions(sps_320) == (320, 240)
+    assert tc._sps_dimensions(sps_480) == (480, 360)
+    assert tc._sps_dimensions(sps_720) == (720, 576)
+    assert tc._sps_dimensions(sps_1080) == (1920, 1080)
+
+    # High profile (100), chroma_format_idc=3 (4:4:4), poc_type=1, interlaced (frame_mbs_only=0), no crop -> 640x480
+    high_sps = b"\x67" + _pack_bits(
+        (100, 8), (0, 8), (31, 8), _ue_bits(0),
+        _ue_bits(3), (0, 1), _ue_bits(0), _ue_bits(0), (0, 1), (0, 1),
+        _ue_bits(0), _ue_bits(1), (0, 1), _ue_bits(0), _ue_bits(0), _ue_bits(1), _ue_bits(0),
+        _ue_bits(1), (0, 1),
+        _ue_bits(39), _ue_bits(14),  # 40*16=640, 2*15*16=480
+        (0, 1), (0, 1), (1, 1), (0, 1),
+    )
+    assert tc._sps_dimensions(high_sps) == (640, 480)
+
+    # High profile with seq_scaling_matrix_present_flag=1 returns None (safe fallback)
+    high_scaled = b"\x67" + _pack_bits(
+        (100, 8), (0, 8), (31, 8), _ue_bits(0),
+        _ue_bits(1), _ue_bits(0), _ue_bits(0), (0, 1), (1, 1),
+    )
+    assert tc._sps_dimensions(high_scaled) is None
+
+    # Invalid / truncated / out-of-range SPSs all return None safely
+    tiny_sps = b"\x67" + _pack_bits(
+        (66, 8), (0, 8), (30, 8), _ue_bits(0),
+        _ue_bits(0), _ue_bits(2), _ue_bits(1), (0, 1),
+        _ue_bits(0), _ue_bits(0),  # 16x16 < 64
+        (1, 1), (1, 1), (0, 1),
+    )
+    assert tc._sps_dimensions(tiny_sps) is None
+    assert tc._sps_dimensions(None) is None
+    assert tc._sps_dimensions(b"\x68\xee\x01\x44") is None
+    assert tc._sps_dimensions(b"\x67\x42") is None
+    assert tc._sps_dimensions(b"\x67\x42\xc0\x1f") is None
+    assert tc._sps_dimensions(b"\x67\x42\xc0\x1f" + b"\x00" * 8) is None
+
+
+def test_fixed_canvas_and_fast_initial_keyframes_in_ffmpeg_args(monkeypatch):
+    """fixed_canvas=True locks a square-SAR padded canvas clamped to the opening
+    SPS (no upscaling on 320x240 panels, single SPS across 720x576 -> 320x240),
+    and -force_key_frames emits 0.5 s keyframes for the first 2 s then 1 s."""
+    import asyncio
+
+    seen = []
+
+    async def spawn(*args, **_kw):
+        seen.append(args)
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+    pps = b"\x68\xee\x01\x44"
+
+    async def run_one(sps, **kw):
+        t = tc.Transcoder(sps, pps if sps else None, **kw)
+        assert await t.start(lambda: ([], []))
+        await t.stop()
+
+    asyncio.run(run_one(sps_720, max_width=480, max_height=360, fixed_canvas=True))
+    asyncio.run(run_one(sps_320, max_width=640, max_height=480, fixed_canvas=True))
+    asyncio.run(run_one(None, max_width=480, max_height=360, fixed_canvas=True))
+    asyncio.run(run_one(sps_320, max_width=640, max_height=480, fixed_canvas=False))
+
+    # 720x576 ring into 480x360 cellular tier -> 480x360 fixed canvas with setsar=1
+    vf0 = seen[0][seen[0].index("-vf") + 1]
+    assert "scale=480:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=480:360:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf0
+    assert seen[0][seen[0].index("-force_key_frames") + 1] == "expr:isnan(prev_forced_t)+gte(t,prev_forced_t+if(lt(t,2),0.5,1))"
+
+    # 320x240 ring (e.g. 40515) into 640x480 LAN tier -> clamped to 320x240 (zero upscaling)
+    vf1 = seen[1][seen[1].index("-vf") + 1]
+    assert "scale=320:240:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf1
+
+    # Unknown SPS with fixed_canvas=True -> falls back to max_width x max_height
+    vf2 = seen[2][seen[2].index("-vf") + 1]
+    assert "scale=480:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=480:360:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf2
+
+    # Outgoing view (fixed_canvas=False) -> downscale-only without pad/setsar
+    vf3 = seen[3][seen[3].index("-vf") + 1]
+    assert "scale='min(iw,640)':'min(ih,480)'" in vf3 and "pad=" not in vf3
+
+
+def test_transcoder_closes_seq_gap_only_on_mid_stream_sps_change(caplog):
+    """When a panel switches resolution on the same SSRC after aborting an
+    in-flight frame (leaving a 6-7 packet seq hole before the new SPS),
+    Transcoder._send() closes that hole via AvRtp.follow(). Ordinary same-SPS
+    relay losses and contiguous SPS changes are left untouched."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts_val, payload, ssrc=0x1111):
+        return st.pack("!BBHII", 0x80, 96, seq, ts_val, ssrc) + payload
+
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+
+    caplog.set_level(logging.DEBUG, logger=tc.__name__)
+    t = tc.Transcoder(sps_720, b"\x68\xee\x01\x44")
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 90000, sps_720), mk(101, 90000, b"\x65\x00")])
+    t.begin()
+
+    # Normal relay loss (7 packets dropped) followed by the SAME SPS: gap preserved.
+    t.feed(mk(109, 93600, sps_720))
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 109
+    assert "closing gap" not in caplog.text
+
+    # Resolution switch: 7 packets aborted (110..116) followed by NEW SPS at 117.
+    t.feed(mk(117, 97200, sps_320))
+    t.feed(mk(118, 97200, b"\x65\x00"))
+    assert st.unpack_from("!H", sent[-2], 2)[0] == 110
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 111
+    assert "panel SPS changed across 7-packet seq gap, closing gap" in caplog.text
+
+    # Contiguous SPS switch (raw_gap == 1) does not shift seq_off further.
+    prev_off = t._in_rtp.seq_off
+    t.feed(mk(119, 100800, sps_720))
+    assert t._in_rtp.seq_off == prev_off
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 112
+
+    # Switch via STAP-A across a second gap (5 packets aborted) also closes cleanly.
+    stap_320 = b"\x78" + len(sps_320).to_bytes(2, "big") + sps_320
+    t.feed(mk(125, 104400, stap_320))
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 113
+

@@ -202,6 +202,37 @@ def test_nals_before_the_first_sps_are_dropped_and_the_queue_is_bounded(monkeypa
     assert all(w == fg._SC + SPS for w in proc.stdin.writes)
 
 
+def test_grabber_appends_aud_after_idr_to_flush_frame_zero_snapshot(monkeypatch):
+    """Appending an H.264 Access Unit Delimiter (0x09 0xf0) right after an IDR
+    NAL forces ffmpeg's h264_parser to flush the IDR immediately (~42 ms)
+    instead of holding frame 0 until P-frame #1 arrives."""
+    proc = _Proc()
+    _spawner(monkeypatch, proc)
+    proto = _proto()
+
+    async def run():
+        fg.start(proto)
+        proto.frame_sink(SPS)
+        proto.frame_sink(PPS)
+        proto.frame_sink(IDR)
+        proto.frame_sink(P)
+        for _ in range(50):
+            if len(proc.stdin.writes) >= 5:
+                break
+            await asyncio.sleep(0.005)
+        fg._grabber.cancel()
+        await asyncio.gather(fg._grabber, return_exceptions=True)
+
+    asyncio.run(run())
+    assert proc.stdin.writes == [
+        fg._SC + SPS,
+        fg._SC + PPS,
+        fg._SC + IDR,
+        fg._SC + b"\x09\xf0",
+        fg._SC + P,
+    ]
+
+
 def test_a_grabber_whose_ffmpeg_does_not_start_leaves_no_photo(monkeypatch):
     _spawner(monkeypatch, FileNotFoundError("ffmpeg"))
 

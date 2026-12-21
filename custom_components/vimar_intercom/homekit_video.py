@@ -205,6 +205,7 @@ class DirectVideo:
             self._anchor = (panel_ts, self._ts_base)
         anchor_panel, anchor_ours = self._anchor
         delta = (panel_ts - anchor_panel) & _MASK32
+        clock_reanchored = False
         if not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None:
             now = time.monotonic()
             dt_wall = max(0.0, now - self._last_pkt_mono)
@@ -245,6 +246,7 @@ class DirectVideo:
                     self._clock_base_at = now
                     anchor_panel, anchor_ours = self._anchor
                     delta = 0
+                    clock_reanchored = True
                     _LOGGER.info(
                         "HomeKit: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
                         (dt_rtp - expected) / _VIDEO_CLOCK,
@@ -263,7 +265,11 @@ class DirectVideo:
             self.stats["late_dropped"] += 1
             return
         self._send(packet, (anchor_ours + delta) & _MASK32)
-        if not self._sr_sent:
+        if not self._sr_sent or ssrc_swapped or clock_reanchored:
+            # Refresh the NTP↔RTP Sender Report immediately on the first packet,
+            # on a transcoder/panel SSRC swap, or after a same-SSRC clock
+            # re-anchor so iOS/HomeHub does not wait up to SR_INTERVAL (2 s)
+            # with a stale lip-sync mapping.
             self._send_sr()
 
     def _follow_new_stream(self, packet: bytes) -> None:
@@ -343,8 +349,12 @@ class DirectVideo:
                 self._clock_base_at = self._last_pkt_mono
 
     def _sender_report(self) -> bytes:
+        # Extrapolate RTP timestamp using monotonic elapsed time so an NTP
+        # wall-clock adjustment cannot jump or rewind the reported RTP clock,
+        # while stamping the NTP wall-clock header from time.time().
         now = time.time()
-        rtp_now = (self._last_ts + int((now - self._last_wall) * _VIDEO_CLOCK)) & _MASK32
+        dt = max(0.0, time.monotonic() - self._last_pkt_mono) if self._last_pkt_mono is not None else 0.0
+        rtp_now = (self._last_ts + int(dt * _VIDEO_CLOCK)) & _MASK32
         frac = int((now % 1) * (1 << 32)) & _MASK32
         return struct.pack("!BBHIIIIII", 0x80, 200, 6, self._ssrc,
                            (int(now) + _NTP_EPOCH) & _MASK32, frac, rtp_now,

@@ -1234,7 +1234,7 @@ class TestAudioBridgeHardening:
             bridge._talk_last_at = time.monotonic() - 1.0
             bridge._from_encoder(rtp(1, 960, ssrc=0x2222), ("127.0.0.1", 55555))
             bridge._last_rtp_ts = 960
-            bridge._last_rtp_wall = time.time()
+            bridge._last_rtp_mono = time.monotonic()
             bridge._send_sr()
             assert bridge.stats["sr_sent"] == 0
             assert bridge._send_talk_keepalive() is False
@@ -1283,5 +1283,132 @@ class TestAudioBridgeHardening:
             assert calls["rtp"] == 5 and calls["sr"] == 1
             bridge._phone_tr = real_phone
             await bridge.stop()
+
+        asyncio.run(scenario())
+
+    def test_prewarm_talk_seeds_keepalive_discards_prewarm_pcm_and_reanchors_voice(self, monkeypatch):
+        """prewarm_talk() starts ffmpeg ahead of the first Talk press, sends
+        one Opus silence keepalive to initialize the decoder, discards decoded
+        prewarm silence in _pump_pcm(), and seamlessly re-anchors seq/ts when
+        the phone's first real Talk SSRC arrives."""
+        decoders: list[_ListeningDecoder] = []
+        forwarded_pcm: list[bytes] = []
+
+        async def spawn(*args, **_kw):
+            with open(args[args.index("-i") + 1]) as f:
+                port = int(f.read().split("m=audio ")[1].split()[0])
+            dec = _ListeningDecoder(port)
+            decoders.append(dec)
+            return dec
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, forwarded_pcm.append)
+            await bridge.start()
+            try:
+                bridge.prewarm_talk()
+                bridge.prewarm_talk()  # idempotent while starting
+                for _ in range(100):
+                    if bridge._talk_ready:
+                        break
+                    await asyncio.sleep(0.01)
+                assert bridge._talk_ready and bridge._talk_prewarmed and len(decoders) == 1
+                await asyncio.sleep(0.02)
+                ka_pkt, _ = decoders[0].sock.recvfrom(2048)
+                ka_seq, ka_ts, ka_ssrc = struct.unpack_from("!HII", ka_pkt, 2)
+                assert ka_pkt[12:] == audio._OPUS_SILENCE
+
+                # Prewarmed silence decoded before any phone packet is ignored.
+                orig_proc = bridge._talk_proc
+                bridge._talk_proc = type(
+                    "P", (), {"returncode": 0, "stdout": type("S", (), {
+                        "chunks": [b"\x00" * 320],
+                        "read": lambda self, _n: asyncio.sleep(0, result=self.chunks.pop(0) if self.chunks else b""),
+                    })()}
+                )()
+                await bridge._pump_pcm()
+                bridge._talk_proc = orig_proc
+                assert forwarded_pcm == [] and bridge.stats["pcm_frames"] == 0
+
+                # First real phone packet (different SSRC, arbitrary random seq/ts)
+                # clears _talk_prewarmed and re-anchors cleanly past the keepalive.
+                phone_tx = audio.SRTPContext(KEY)
+                voice_plain = rtp(41234, 99999999, ssrc=0x55555555, payload=b"\xab\xcd\xef")
+                bridge._from_phone(phone_tx.protect(voice_plain), ("127.0.0.1", 9))
+                assert not bridge._talk_prewarmed and bridge.stats["from_phone"] == 1
+                await asyncio.sleep(0.02)
+                v_pkt, _ = decoders[0].sock.recvfrom(2048)
+                v_seq, v_ts, v_ssrc = struct.unpack_from("!HII", v_pkt, 2)
+                assert v_ssrc == ka_ssrc
+                assert v_seq == (ka_seq + 1) & 0xFFFF
+                assert audio._signed32(v_ts - ka_ts) >= 960
+                assert v_pkt[12:] == b"\xab\xcd\xef"
+            finally:
+                await bridge.stop()
+                for d in decoders:
+                    d.sock.close()
+
+        asyncio.run(scenario())
+
+    def test_sender_report_uses_monotonic_delta_immune_to_wall_clock_step(self, monkeypatch):
+        """An NTP wall-clock jump must not distort the RTP timestamp in audio SRs."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        try:
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            bridge._ssrc = 0x1234
+            bridge._last_rtp_ts = 10000
+            mono = [500.0]
+            wall = [1_700_000_000.0]
+            monkeypatch.setattr(audio.time, "monotonic", lambda: mono[0])
+            monkeypatch.setattr(audio.time, "time", lambda: wall[0])
+            bridge._last_rtp_mono = mono[0]
+            # Wall clock jumps backwards by 60 s (NTP step) while 0.25 s elapses monotonically.
+            mono[0] = 500.25
+            wall[0] = 1_699_999_940.0
+            sr = bridge._sender_report()
+            rtp_ts = struct.unpack_from("!I", sr, 16)[0]
+            assert rtp_ts == 10000 + int(0.25 * 16000)
+        finally:
+            sock.close()
+
+    def test_port_bound_falls_back_to_bind_probe_without_procfs(self, monkeypatch):
+        """On platforms without /proc/net/udp, port_bound falls back to binding."""
+        monkeypatch.setattr(audio, "_PROC_UDP_LOCAL", {"/nonexistent/proc/udp": ("0100007F",)})
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            assert audio.port_bound(port) is True
+        assert audio.port_bound(port) is False
+
+    def test_stop_ffmpeg_kills_process_on_cancellation(self):
+        """Cancelling stop_ffmpeg mid-wait (e.g. during HA shutdown while a
+        background transcoder retirement runs) must SIGKILL the process."""
+        class StubbornProc:
+            returncode = None
+            killed = False
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                await asyncio.sleep(10)
+
+        async def scenario():
+            proc = StubbornProc()
+            task = asyncio.create_task(audio.stop_ffmpeg(proc))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert proc.killed
 
         asyncio.run(scenario())

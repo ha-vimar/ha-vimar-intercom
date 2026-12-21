@@ -541,8 +541,8 @@ class VimarDoorbell(Camera):
                     while (not tc.gop.has_keyframe and tc.running
                            and gen == self._call_gen and not self._closed
                            and waited < KEYFRAME_WAIT):
-                        await asyncio.sleep(0.02)
-                        waited += 0.02
+                        await asyncio.sleep(0.01)
+                        waited += 0.01
                     if not tc.running or not tc.gop.has_keyframe:
                         ok = False
             except BaseException:
@@ -568,15 +568,15 @@ class VimarDoorbell(Camera):
             self._transcoder = tc
             if old_same_call is not None:
                 self._migrate_transcoder_sinks(old_same_call, tc)
-                # Retire the previous encoder in a tracked, shielded task so
-                # cancelling _ensure_transcoder after ownership changed can
-                # never leak old_same_call's ffmpeg, sockets, or SDP file.
-                await asyncio.shield(self._spawn(self._retire_transcoder(old_same_call)))
+                # Detach the old encoder synchronously so panel packets stop
+                # feeding it immediately, then retire its ffmpeg/sockets/SDP in
+                # a tracked background task. Yield one event-loop turn so
+                # teardown begins right away (SIGTERM #1) without blocking the
+                # incoming view for ~192-251 ms waiting for ffmpeg to exit.
+                hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
+                self._spawn(old_same_call.stop())
+                await asyncio.sleep(0)
             return tc
-
-    async def _retire_transcoder(self, tc: Transcoder) -> None:
-        hkm.remove_video_sink(tc.feed, tc.video_proto)
-        await tc.stop()
 
     def _on_transcoder_exit(self, tc: Transcoder) -> None:
         """Unexpected mid-call transcoder exit: fall attached views back to
@@ -677,6 +677,12 @@ class VimarDoorbell(Camera):
         effective = self._effective_video_target(session_info.get("v_target"))
         if self._transcoder_fits(tc, effective, allow_upscale=True):
             return
+        if self._transcoder_lock.locked():
+            # A transcoder start/replacement is already in flight; coalesce this
+            # TMMBR into a short deferred check instead of queuing a competing
+            # reconfigure or prematurely stamping _last_reconfigure_at.
+            self._schedule_reconfigure(0.25, reason=f"TMMBR {capped}k (in-flight)")
+            return
         now = time.monotonic()
         wait = RECONFIGURE_MIN_INTERVAL - (now - self._last_reconfigure_at)
         if wait > 0:
@@ -727,8 +733,8 @@ class VimarDoorbell(Camera):
         frame = self._live_picture()
         waited = 0.0
         while not frame and waited < SNAPSHOT_WAIT and (sip.ringing() or self._hub.in_call):
-            await asyncio.sleep(0.1)
-            waited += 0.1
+            await asyncio.sleep(0.02)
+            waited += 0.02
             frame = self._live_picture()
         if waited:
             _LOGGER.debug("HomeKit: snapshot waited %.1f s for the first frame (%s)",
@@ -965,8 +971,8 @@ class VimarDoorbell(Camera):
                 # leaving the Home app spinning for the full 15 s CALL_WAIT.
                 _LOGGER.warning("HomeKit: call ended before connecting (after %.1f s)", waited)
                 return False
-            await asyncio.sleep(0.02)
-            waited += 0.02
+            await asyncio.sleep(0.01)
+            waited += 0.01
         if not (self._hub.video_active or self._hub.in_call or (ring_no_early and sip.ringing())):
             _LOGGER.warning("HomeKit: no call after %.0f s", CALL_WAIT)
             return False
@@ -976,12 +982,17 @@ class VimarDoorbell(Camera):
             # (a round trip through the relay). Early media already brings
             # the picture and the sound.
             self._spawn(self._answer_for(session_info, "view opened"))
+        if hkm.video_negotiated(self._hub):
+            # SIP 200 OK / 183 already negotiated an active video stream: let
+            # _open_audio() start immediately instead of blocking first audio
+            # for 350-520 ms while _open_video() awaits the first video packet.
+            return not session_info.get("stopping")
         waited = 0.0
         while not hkm.video_ready(self._hub) and waited < VIDEO_WAIT:
             if session_info.get("stopping"):
                 return False
-            await asyncio.sleep(0.02)
-            waited += 0.02
+            await asyncio.sleep(0.01)
+            waited += 0.01
         return not session_info.get("stopping")
 
     async def _open_stream(self, session_info, stream_config) -> bool:
@@ -989,9 +1000,9 @@ class VimarDoorbell(Camera):
         into session_info as soon as it exists, so a close finds it mid-way.
 
         The audio needs only to know whether the call has video (without it,
-        its ffmpeg sends a black picture). It used to start after the video,
-        re-encoder included: first audio waited about 0.9 s for a picture it
-        does not depend on (40515, #32)."""
+        its ffmpeg sends a black picture). When SIP SDP already negotiated
+        video, audio starts as soon as the call connects while _open_video()
+        waits for the first video packet in parallel."""
         # Record the negotiated video target BEFORE _open_call so the early
         # transcoder launches directly at cellular/HomeHub bounds (e.g. 132k,
         # 480x360) instead of starting at 300k and immediately restarting.
@@ -1002,7 +1013,7 @@ class VimarDoorbell(Camera):
                 session_info["v_max_bitrate"] = target["max_bitrate"]
         if not await self._open_call(session_info) or session_info.get("stopping"):
             return False
-        direct = hkm.video_ready(self._hub)
+        direct = hkm.video_ready(self._hub) or hkm.video_negotiated(self._hub)
         # gather: a cancelled start cancels both; each part's pieces are in
         # session_info already, and the close releases them.
         video_mode, audio_ok = await asyncio.gather(
@@ -1038,7 +1049,20 @@ class VimarDoorbell(Camera):
             session_info["video"] = video
             video.on_first_packet = lambda: _mark(session_info, "first packet")
             video.on_tmmbr = lambda kbps: self._on_tmmbr(session_info, kbps)
-            if not hkm.gop_has_keyframe():
+            await video.open()
+            if session_info.get("stopping"):
+                return None
+            if not hkm.video_ready(self._hub):
+                # Audio already started in parallel once SIP negotiated video;
+                # wait here for the first video RTP packet from the panel.
+                waited = 0.0
+                while not hkm.video_ready(self._hub) and waited < VIDEO_WAIT:
+                    if session_info.get("stopping"):
+                        return None
+                    await asyncio.sleep(0.01)
+                    waited += 0.01
+            video_arrived = hkm.video_ready(self._hub)
+            if video_arrived and not hkm.gop_has_keyframe():
                 # No whole keyframe cached (e.g. just after a lost packet): ask
                 # for one now. A panel that honours it (the 40515: IDR in about
                 # 0.25 s) opens the view at once instead of at its next own
@@ -1046,9 +1070,8 @@ class VimarDoorbell(Camera):
                 # nothing but the request. Both paths below need a panel IDR:
                 # the re-encoder decodes from it too.
                 self._spawn(sip.send_keyframe_request())
-            await video.open()
             tc = (await self._ensure_transcoder(session_info, target=target)
-                  if self._smooth else None)
+                  if self._smooth and video_arrived else None)
             if tc:
                 _mark(session_info, "transcoder")
             if session_info.get("stopping"):
@@ -1066,8 +1089,8 @@ class VimarDoorbell(Camera):
                         tc = cur
                     if tc is self._transcoder and tc.running and tc.gop.has_keyframe:
                         break
-                    await asyncio.sleep(0.02)
-                    waited += 0.02
+                    await asyncio.sleep(0.01)
+                    waited += 0.01
             if tc and tc is self._transcoder and tc.running and tc.gop.has_keyframe:
                 _mark(session_info, "keyframe")
                 # No await until attached (see below).
@@ -1079,12 +1102,13 @@ class VimarDoorbell(Camera):
                 session_info["video_detach"] = lambda t=tc, v=video: t.remove_sink(v.on_live)
                 video_mode = "re-encoded"
             else:
-                waited = 0.0
-                while not hkm.gop_has_keyframe() and waited < KEYFRAME_WAIT:
-                    if session_info.get("stopping"):
-                        return None
-                    await asyncio.sleep(0.02)
-                    waited += 0.02
+                if video_arrived:
+                    waited = 0.0
+                    while not hkm.gop_has_keyframe() and waited < KEYFRAME_WAIT:
+                        if session_info.get("stopping"):
+                            return None
+                        await asyncio.sleep(0.01)
+                        waited += 0.01
                 if hkm.gop_has_keyframe():
                     _mark(session_info, "keyframe")
                 # No await from here until attached: the replayed group and the
@@ -1139,6 +1163,10 @@ class VimarDoorbell(Camera):
         await bridge.start()
         if session_info.get("stopping"):
             return False
+        # Pre-warm the Talk decoder while the view opens so the first Talk
+        # press has 0 ms cold-spawn delay and no standing tx_buf backlog.
+        if hasattr(bridge, "prewarm_talk"):
+            bridge.prewarm_talk()
 
         a_pt = _pt(stream_config.get("a_payload_type"), 110)
         a_bitrate = int(stream_config.get("a_max_bitrate") or 24)

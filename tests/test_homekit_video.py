@@ -677,3 +677,45 @@ def test_network_stall_and_delayed_burst_does_not_shift_clock(rig, monkeypatch, 
     assert "clock jumped by" in caplog.text
     assert (ts(rtp2[2]) - ts(rtp2[1])) & 0xFFFFFFFF == int(0.1 * 90000)
 
+
+def test_immediate_sr_on_ssrc_swap_and_clock_reanchor_and_monotonic_delta(rig, monkeypatch):
+    """After an SSRC swap (e.g. transcoder migration) or same-SSRC clock jump,
+    DirectVideo emits an RTCP SR right away instead of waiting up to SR_INTERVAL.
+    Also verifies _sender_report uses monotonic elapsed time immune to NTP steps."""
+    dv, received, run, _phone, _ours, _loop = rig
+    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    run(dv.begin, [], [])
+    at(100.0, dv.on_live, panel(10, 90000, IDR_A, marker=True, ssrc=0x1111))
+    _, rtcp0 = received()
+    assert len(rtcp0) == 1 and rtcp0[0][1] == 200
+
+    # SSRC swap emits a fresh SR immediately.
+    at(100.05, dv.on_live, panel(1, 5000, IDR_A, marker=True, ssrc=0x2222))
+    _, rtcp1 = received()
+    assert len(rtcp1) == 1 and rtcp1[0][1] == 200
+
+    # Same-SSRC +20 s clock jump re-anchor also emits a fresh SR immediately.
+    at(100.10, dv.on_live, panel(2, 5000 + 20 * 90000, P1, marker=True, ssrc=0x2222))
+    _, rtcp2 = received()
+    assert len(rtcp2) == 1 and rtcp2[0][1] == 200
+
+    # NTP wall-clock backward step does not corrupt RTP extrapolation in _sender_report.
+    mono = [500.0]
+    wall = [1_700_000_000.0]
+    monkeypatch.setattr(video.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(video.time, "time", lambda: wall[0])
+    dv._last_ts = 100000
+    dv._last_pkt_mono = mono[0]
+    mono[0] = 500.25
+    wall[0] = 1_699_999_900.0
+    sr = dv._sender_report()
+    assert struct.unpack_from("!I", sr, 16)[0] == 100000 + int(0.25 * 90000)
+

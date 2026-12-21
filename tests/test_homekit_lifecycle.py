@@ -2590,3 +2590,98 @@ def test_homekit_talk_takes_over_away_message(acc):
     a._hub.take_over_call = lambda: took.append(1) or True
     a._on_phone_voice()
     assert took == [1] and a._answered is True
+
+
+def test_retiring_old_transcoder_does_not_block_incoming_view(transcoding, acc):
+    """Replacing a 300k prewarmed transcoder with a 132k cellular one must
+    detach the old sink synchronously and return the new transcoder without
+    blocking on the old ffmpeg's ~200 ms shutdown wait."""
+    import time as _time
+
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+
+    class SlowStopTranscoder(FakeTranscoder):
+        async def stop(self):
+            await asyncio.sleep(0.25)
+            await super().stop()
+
+    old_tc = SlowStopTranscoder(None, None, max_bitrate=300, max_width=640, max_height=480, max_fps=15)
+    old_tc.generation = a._call_gen
+    old_tc.video_proto = hk.media.video_proto
+    a._transcoder = old_tc
+    a.sinks.append(old_tc.feed)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        t0 = _time.monotonic()
+        new_tc = await a._ensure_transcoder(info, target={"max_bitrate": 132, "max_width": 480, "max_height": 360, "max_fps": 15})
+        elapsed = _time.monotonic() - t0
+        assert new_tc is not None and new_tc is not old_tc
+        assert old_tc.feed not in a.sinks, "old sink detached synchronously"
+        assert elapsed < 0.15, f"_ensure_transcoder blocked on old_tc.stop(): {elapsed:.3f}s"
+        # Wait for background retirement task to finish cleanly.
+        await asyncio.gather(*list(a._tasks))
+        assert old_tc.stopped
+
+    asyncio.run(scenario())
+
+
+def test_outgoing_audio_starts_in_parallel_while_waiting_for_first_video_packet(acc, monkeypatch):
+    """Once SIP 200 OK negotiates video (video_negotiated=True), _open_audio()
+    must start immediately instead of blocking behind VIDEO_WAIT for the first
+    video RTP packet (~350-520 ms saved on outgoing calls)."""
+    a, procs, gate = acc
+    video_ready = [False]
+    prewarmed = []
+
+    class PrewarmBridge(FakeBridge):
+        def prewarm_talk(self):
+            prewarmed.append(self)
+
+    monkeypatch.setattr(hk, "AudioBridge", PrewarmBridge)
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: True)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    info = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        task = asyncio.create_task(a.start_stream(info, {}))
+        # Audio ffmpeg and Talk prewarm start BEFORE the first video packet arrives.
+        for _ in range(50):
+            if procs and prewarmed:
+                break
+            await asyncio.sleep(0.01)
+        assert procs and prewarmed and not video_ready[0]
+        video_ready[0] = True
+        assert await task is True
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
+def test_tmmbr_during_in_flight_transcoder_lock_defers_instead_of_competing(transcoding, acc):
+    """A TMMBR arriving while _transcoder_lock is already held must update the
+    session's v_target and schedule a deferred check instead of stamping
+    _last_reconfigure_at or spawning a competing immediate reconfigure."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        a._last_reconfigure_at = 0.0
+        async with a._transcoder_lock:
+            a._on_tmmbr(info, 96)
+            assert info["v_target"]["max_bitrate"] == 96
+            assert a._last_reconfigure_at == 0.0
+            assert a._tmmbr_pending is not None
+        a._cancel_pending_reconfigure()
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())

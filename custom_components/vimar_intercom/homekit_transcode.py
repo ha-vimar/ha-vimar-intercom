@@ -322,20 +322,25 @@ class Transcoder:
         except asyncio.CancelledError:
             written.add_done_callback(_unlink_when_written)
             raise
-        # True VFR cap + downscale-only filter:
-        # - select drops frames arriving faster than max_fps (e.g. 25 fps ring
-        #   capped for a 15 fps HomeHub view) without ever duplicating frames
-        #   when the panel runs slower or stalls (e.g. 8 fps). The 0.95 factor
-        #   absorbs +-5% (~3.3 ms at 15 fps) RTP timestamp jitter so a 15 fps
-        #   source at max_fps=15 keeps every frame while 16 fps+ is capped
-        #   below max_fps, and lt(t,prev_selected_t) resets on timestamp wrap.
+        # True VFR leaky-bucket rate limiter + downscale-only filter:
+        # - Register 0 (ld(0)) tracks the next ideal release timestamp,
+        #   advancing by 1/max_fps from max(t, ld(0)) on each accepted frame,
+        #   with a half-frame tolerance (0.5/max_fps) that absorbs real panel
+        #   RTP jitter (40-81 ms measured on 40517 15 fps streams) without
+        #   exceeding max_fps long-term. Restores full ~15 fps on jittered
+        #   15 fps views (up from 8.8-10.0 fps under the old fixed 0.95/F gap),
+        #   lifts 25 fps incoming rings from 12.5 to 15.0 fps, caps 16+ fps
+        #   streams at <=max_fps, never duplicates slower streams (e.g. 8 fps),
+        #   resets cleanly on timestamp wrap (lt(t, ld(0)-1)), and drops 100%
+        #   of 1-tick compressed mid-GOP backlog frames before the live edge.
         # - -fps_mode passthrough preserves exact panel RTP timestamps so x264
         #   VFR VBV stays on target across both 15 fps views and 25 fps rings
         #   (ffmpeg 8.1's -fpsmax runs CFR and duplicates slow streams; the old
         #   hard-coded :fps=15 overran 25 fps rings by 1.67x to 520-750 kbit/s).
+        f = self.max_fps
         video_vf = (
-            f"select='isnan(prev_selected_t)+lt(t,prev_selected_t)"
-            f"+gte(t-prev_selected_t,0.95/{self.max_fps})',"
+            f"select='if(eq(n,0)+lt(t,ld(0)-1),st(0,t+1/{f})*0+1,"
+            f"if(gte(t,ld(0)-0.5/{f}),st(0,max(t,ld(0))+1/{f})*0+1,0))',"
             f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
             ":force_original_aspect_ratio=decrease:force_divisible_by=2"
         )
@@ -371,8 +376,13 @@ class Transcoder:
             "-payload_type", "96", "-f", "rtp",
             f"rtp://127.0.0.1:{out_port}?pkt_size=1200",
             # Second output: pictures for the Home app, from the same decoder.
-            "-an", "-vf", f"fps={SNAPSHOT_FPS}", "-c:v", "mjpeg", "-q:v", "5",
-            "-f", "image2pipe", "pipe:1",
+            # -strict unofficial permits limited-range yuv420p into mjpeg
+            # without ffmpeg 8.1 warnings; -threads 1 avoids frame-thread init
+            # warnings on fast teardown and prevents buffering JPEGs behind
+            # later frames; -flush_packets 1 delivers each JPEG immediately.
+            "-an", "-vf", f"fps={SNAPSHOT_FPS}", "-c:v", "mjpeg",
+            "-strict", "unofficial", "-threads", "1", "-q:v", "5",
+            "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE)
@@ -392,8 +402,8 @@ class Transcoder:
         while not port_bound(self._in_port) and waited < BIND_TIMEOUT:
             if not self.running:
                 return False
-            await asyncio.sleep(0.02)
-            waited += 0.02
+            await asyncio.sleep(0.01)
+            waited += 0.01
         if not self.running or not port_bound(self._in_port):
             await stop_ffmpeg(self._proc)
             return False

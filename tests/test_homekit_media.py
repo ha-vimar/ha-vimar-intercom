@@ -751,3 +751,36 @@ def test_moderate_backwards_sequence_restart_resyncs_after_five_packets(monkeypa
         tap._send(_voice(100 + i, (210 + i) * 160))
     resynced_seq = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
     assert (resynced_seq - head_seq) & 0xFFFF == 1
+
+
+def test_silence_fill_does_not_creep_forward_under_tick_jitter(monkeypatch):
+    """Repeated >10 ms scheduling hiccups followed by on-time ticks previously
+    ratcheted _last_ts forward by +20 ms per event (+120 ms over 17.5 s).
+    Advancing on the 20 ms slot grid keeps long-term silence drift at 0 ms."""
+    now = [100.0]
+    monkeypatch.setattr(hkm.time, "monotonic", lambda: now[0])
+    tap = _tap(monkeypatch)
+    tap._last_audio = 0.0  # past FILL_AFTER
+    tap._fill_once()
+    ts0 = struct.unpack_from("!I", tap._sock.sent[0][1], 4)[0]
+    # Simulate 200 pairs of (31 ms late tick, 9 ms catch-up tick) = 8.000 s total.
+    for _ in range(200):
+        now[0] += 0.031
+        tap._fill_once()
+        now[0] += 0.009
+        tap._fill_once()
+    ts_end = struct.unpack_from("!I", tap._sock.sent[-1][1], 4)[0]
+    elapsed_samples = (ts_end - ts0) & 0xFFFFFFFF
+    expected_samples = round(8.0 * 8000)
+    assert abs(elapsed_samples - expected_samples) <= 160, (elapsed_samples, expected_samples)
+
+
+def test_video_negotiated_reflects_active_remote_video_addr(monkeypatch):
+    import types
+    proto = FakeVideoProto([])
+    proto.remote_addr = None
+    monkeypatch.setattr(media, "video_proto", proto)
+    assert not hkm.video_negotiated(types.SimpleNamespace(video_active=True))
+    proto.remote_addr = ("192.0.2.1", 4002)
+    assert hkm.video_negotiated(types.SimpleNamespace(video_active=True))
+    assert not hkm.video_negotiated(types.SimpleNamespace(video_active=False))

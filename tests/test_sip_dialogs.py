@@ -752,7 +752,7 @@ def test_401_uses_authorization_header_and_preserves_proxy_challenge(rete, monke
     monkeypatch.setattr(sip, "_proxy_challenge", 'Digest realm="proxy", nonce="p0"')
 
     def on_msg(m):
-        if "Authorization:" not in m:
+        if "\r\nAuthorization:" not in m:
             hdr = dict(line.split(": ", 1) for line in m.split("\r\n\r\n")[0].split("\r\n")[1:] if ": " in line)
             return [(f"SIP/2.0 401 Unauthorized\r\nVia: {hdr['Via']}\r\n"
                      f"From: {hdr['From']}\r\nTo: {hdr['To']}\r\n"
@@ -781,3 +781,190 @@ def test_answer_fits_checks_reenabled_lines_and_transport_changes():
     assert not sip._answer_fits(ans_plain, offer_pt97)
     offer_savp = sip.parse_sdp("v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/SAVP 0\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n")
     assert not sip._answer_fits(ans_plain, offer_savp)
+
+
+async def _noop_async(*_a, **_kw):
+    pass
+
+
+def test_incoming_183_and_200_echo_record_route_and_cloud_contact_instance(rete, monkeypatch):
+    """RFC 3261 §12.1.1: 183 and 200 OK must copy all Record-Route headers from
+    the incoming INVITE verbatim in order (and on cloud TLS include +sip.instance
+    on Contact) so the remote panel/Flexisip can route ACK and BYE back to HA."""
+    inviati, _, _ = rete
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(sip.media, "setup_media", _noop_async)
+    monkeypatch.setattr(sip.media, "stop_media", _noop_async)
+    monkeypatch.setattr(sip.media, "enable_tx", lambda: None)
+    monkeypatch.setattr(sip.media, "audio_proto", None)
+    monkeypatch.setattr(sip.media, "video_proto", None)
+
+    rr1 = "<sips:63.0.0.1:7042;lr>"
+    rr2 = "<sip:127.0.0.1:5060;lr>"
+    sdp_offer = "v=0\r\no=- 1 1 IN IP4 63.0.0.1\r\ns=T\r\nc=IN IP4 63.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n"
+    inv = (
+        f"INVITE sip:id@192.0.2.1:5070;transport=tls SIP/2.0\r\n"
+        f"Via: SIP/2.0/TLS 63.0.0.1:7042;branch=z9hG4bK-rr1\r\n"
+        f"Record-Route: {rr1}\r\n"
+        f"Record-Route: {rr2}\r\n"
+        f"From: <sip:55001@127.0.0.1>;tag=ft1\r\n"
+        f"To: <sip:60000@127.0.0.1>\r\n"
+        f"Call-ID: cid-rr-cloud\r\n"
+        f"CSeq: 20 INVITE\r\n"
+        f"Contact: <sip:60002@127.0.0.1:6095>\r\n"
+        f"Content-Type: application/sdp\r\n"
+        f"Content-Length: {len(sdp_offer)}\r\n\r\n{sdp_offer}"
+    )
+
+    async def scenario():
+        await sip.handle_incoming_invite(inv)
+        r183 = next(m for m in inviati if m.startswith("SIP/2.0 183"))
+        assert f"Record-Route: {rr1}\r\nRecord-Route: {rr2}\r\n" in r183
+        assert ';+sip.instance="<urn:uuid:' in r183
+
+        ok, _ = await sip.do_answer_incoming()
+        assert ok is True
+        r200 = next(m for m in inviati if m.startswith("SIP/2.0 200"))
+        assert f"Record-Route: {rr1}\r\nRecord-Route: {rr2}\r\n" in r200
+        assert ';+sip.instance="<urn:uuid:' in r200
+        sip._clear_call_state()
+        sip._set_in_call(False)
+
+    asyncio.run(scenario())
+
+
+def test_dead_call_media_watchdog_hangs_up_when_rtp_stops(monkeypatch):
+    """When an active call has received RTP and then goes completely silent for
+    CALL_MEDIA_GAP_S (lost remote BYE), _watch_call_media closes the dead call."""
+    monkeypatch.setattr(sip, "CALL_MEDIA_POLL_S", 0.01)
+    monkeypatch.setattr(sip, "CALL_MEDIA_GAP_S", 0.03)
+    hung_up = []
+
+    async def fake_hangup():
+        hung_up.append(True)
+        sip._set_in_call(False)
+
+    monkeypatch.setattr(sip, "do_hangup", fake_hangup)
+    sip._set_in_call(True)
+    sip.call_state["call_id"] = "cid-dead-watch"
+
+    # Zero packets arrived yet: watchdog must NOT fire.
+    monkeypatch.setattr(sip, "_rx_packets", lambda: 0)
+
+    async def run_zero():
+        task = asyncio.create_task(sip._watch_call_media("cid-dead-watch"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await task
+
+    asyncio.run(run_zero())
+    assert hung_up == []
+
+    # Packets flowed (count=42) and then stopped completely -> fires do_hangup().
+    monkeypatch.setattr(sip, "_rx_packets", lambda: 42)
+    asyncio.run(asyncio.wait_for(sip._watch_call_media("cid-dead-watch"), timeout=0.5))
+    assert hung_up == [True]
+
+
+def test_same_panel_invite_preempts_dead_in_call_instead_of_486(rete, monkeypatch):
+    """A new INVITE from the same panel while active-call RTP has been dead for
+    >= DEAD_CALL_PREEMPT_S tears down the zombie dialog and accepts the new ring;
+    live media or a different panel still gets 486 Busy Here."""
+    inviati, _, _ = rete
+    eventi = []
+
+    async def _cap_broadcast(t, msg):
+        eventi.append((t, msg))
+
+    monkeypatch.setattr(sip, "broadcast", _cap_broadcast)
+    monkeypatch.setattr(sip.media, "setup_media", _noop_async)
+    monkeypatch.setattr(sip.media, "stop_media", _noop_async)
+
+    def mk_inv(caller: str, cid: str) -> str:
+        return (
+            f"INVITE sip:id@192.0.2.1:5070;transport=tls SIP/2.0\r\n"
+            f"Via: SIP/2.0/TLS 63.0.0.1:7042;branch=z9hG4bK-{cid}\r\n"
+            f"From: <sip:{caller}@127.0.0.1>;tag=t-{cid}\r\n"
+            f"To: <sip:60000@127.0.0.1>\r\n"
+            f"Call-ID: {cid}\r\n"
+            f"CSeq: 20 INVITE\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        )
+
+    async def scenario():
+        # Case 1: Active media flowing (0.05 s ago) -> 486 Busy Here.
+        sip._set_in_call(True)
+        sip.call_state.update(call_id="live-1", original_target="sip:55001@127.0.0.1")
+        monkeypatch.setattr(sip.media, "last_rx_age", lambda: 0.05)
+        await sip.handle_incoming_invite(mk_inv("55001", "echo-1"))
+        assert any("486 Busy Here" in m and "echo-1" in m for m in inviati)
+
+        # Case 2: Dead media (2.0 s), but DIFFERENT panel (55002) -> 486 Busy Here.
+        monkeypatch.setattr(sip.media, "last_rx_age", lambda: 2.0)
+        await sip.handle_incoming_invite(mk_inv("55002", "other-1"))
+        assert any("486 Busy Here" in m and "other-1" in m for m in inviati)
+
+        # Case 3: Dead media (2.0 s), SAME panel (55001) -> preempt zombie & accept ring!
+        await sip.handle_incoming_invite(mk_inv("55001", "ring-2"))
+        assert not any("486 Busy Here" in m and "ring-2" in m for m in inviati)
+        assert any("180 Ringing" in m and "ring-2" in m for m in inviati)
+        assert ("call_ended", "Chiamata terminata (nessun media)") in eventi
+        assert sip.ringing("ring-2")
+        sip._close_ring()
+
+    asyncio.run(scenario())
+
+
+def test_cloud_outgoing_invite_and_message_preauthenticate_only_on_cloud(rete, monkeypatch):
+    """On cloud TLS with a cached _proxy_challenge, outgoing INVITE and MESSAGE
+    pre-authenticate on attempt 1 (saving a 407 RTT) while still retrying if the
+    nonce is stale. Local UDP stays unauthenticated on attempt 1."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "registered", True)
+    monkeypatch.setattr(sip.media, "setup_media", _noop_async)
+    monkeypatch.setattr(sip.media, "stop_media", _noop_async)
+    monkeypatch.setattr(sip, "send_keyframe_request", _noop_async)
+    cached = 'Digest realm="cloud.example", nonce="n1"'
+
+    # Cloud TLS: MESSAGE pre-authenticates on attempt 1.
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(sip, "_proxy_challenge", cached)
+    on_send["MESSAGE"] = lambda m: [_risposta(m, 200, "OK")]
+    ok, _, code = asyncio.run(sip.send_message("sip:55001@cloud.example", "OPEN_2F"))
+    assert ok and code == 200
+    sent_msgs = [m for m in inviati if m.startswith("MESSAGE ")]
+    assert len(sent_msgs) == 1 and "Proxy-Authorization: Digest" in sent_msgs[0]
+
+    # Cloud TLS: INVITE pre-authenticates on attempt 1 and still retries on stale 407.
+    inviati.clear()
+    calls = {"n": 0}
+
+    def on_inv(m):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            hdr = dict(line.split(": ", 1) for line in m.split("\r\n\r\n")[0].split("\r\n")[1:] if ": " in line)
+            return [(f"SIP/2.0 407 Proxy Authentication Required\r\nVia: {hdr['Via']}\r\n"
+                     f"From: {hdr['From']}\r\nTo: {hdr['To']};tag=p407\r\n"
+                     f"Call-ID: {hdr['Call-ID']}\r\nCSeq: {hdr['CSeq']}\r\n"
+                     f'Proxy-Authenticate: Digest realm="cloud.example", nonce="n2"\r\n'
+                     f"Content-Length: 0\r\n\r\n")]
+        return [_risposta(m, 200, "OK")]
+
+    on_send["INVITE"] = on_inv
+    ok, _ = asyncio.run(sip.do_call("sip:55001@cloud.example"))
+    assert ok is True
+    invs = [m for m in inviati if m.startswith("INVITE ")]
+    assert len(invs) == 2
+    assert 'nonce="n1"' in invs[0] and 'nonce="n2"' in invs[1]
+    sip._clear_call_state()
+    sip._set_in_call(False)
+
+    # Local UDP: never pre-authenticates attempt 1 even if _proxy_challenge is set.
+    inviati.clear()
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", True)
+    monkeypatch.setattr(sip, "_proxy_challenge", cached)
+    on_send["MESSAGE"] = lambda m: [_risposta(m, 200, "OK")]
+    ok, _, _ = asyncio.run(sip.send_message("sip:55001@192.168.1.2", "OPEN_2F"))
+    assert ok is True
+    udp_msgs = [m for m in inviati if m.startswith("MESSAGE ")]
+    assert len(udp_msgs) == 1 and "Proxy-Authorization:" not in udp_msgs[0]

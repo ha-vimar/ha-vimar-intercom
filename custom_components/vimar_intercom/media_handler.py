@@ -225,6 +225,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         self.rtp_ts = random.randint(0, 2**32 - 1)
         self.rtp_ssrc = random.randint(0, 2**32 - 1)
         self.pkt_count = 0
+        self.last_rx_at: float | None = None
         self._srtp_fail = 0
         self.srtp_rx: SRTPContext | None = None
         self.srtp_tx: SRTPContext | None = None
@@ -293,6 +294,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
                 _LOGGER.exception("Audio RTP sink failed")
         payload = rtp[hlen:end]
         self.pkt_count += 1
+        self.last_rx_at = time.monotonic()
         if self.pkt_count == 1:
             _LOGGER.info("First %s audio from %s (%dB)",
                          "SRTP" if self.srtp_rx else "RTP", addr, len(payload))
@@ -427,6 +429,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         self.transport = None
         self.remote_addr = None
         self.pkt_count = 0
+        self.last_rx_at: float | None = None
         self.srtp_rx: SRTPContext | None = None
         # Forward plain RTP (H.264) to the AV ffmpeg only while it's running.
         # Enabled by av_stream.av_subscribe(), disabled by stop_av_ffmpeg() so we
@@ -561,6 +564,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
             return
 
         self.pkt_count += 1
+        self.last_rx_at = time.monotonic()
         if self.pkt_count == 1:
             _LOGGER.info("First video RTP from %s (%dB)", addr, len(rtp))
         if self.pkt_count <= 3 or self.pkt_count % 200 == 0:
@@ -1159,6 +1163,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         aip = audio.get("ip", remote_ip)
         audio_proto.remote_addr = (aip, audio["port"])
         audio_proto.pkt_count = audio_proto._srtp_fail = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1200,6 +1205,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto._tx_allowed = False
         audio_proto.tx_buf.clear()
         audio_proto.pkt_count = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1212,6 +1218,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa e direzione)
         video_proto.set_panel(_current_panel(), incoming=_is_incoming_call(early))
         video_proto.pkt_count = 0
+        video_proto.last_rx_at = None
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False
         video_proto._fua_expected_seq = None
@@ -1280,6 +1287,16 @@ def _forget_video(vp) -> None:
     vp._gop_msgs, vp._gop_hdr = [], []
 
 
+def last_rx_age() -> float | None:
+    """Seconds since the last audio or video RTP packet arrived in the current
+    call, or None if no RTP has arrived yet."""
+    times = [
+        t for proto in (audio_proto, video_proto)
+        if proto is not None and (t := getattr(proto, "last_rx_at", None)) is not None
+    ]
+    return max(0.0, time.monotonic() - max(times)) if times else None
+
+
 def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
@@ -1317,6 +1334,7 @@ async def stop_media():
         audio_proto.tx_buf.clear()
         audio_proto.remote_addr = None
         audio_proto.pkt_count = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1330,6 +1348,7 @@ async def stop_media():
     if video_proto:
         video_proto.remote_addr = None
         video_proto.pkt_count = 0
+        video_proto.last_rx_at = None
         video_proto.srtp_rx = None
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False

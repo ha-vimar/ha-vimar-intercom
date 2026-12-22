@@ -435,5 +435,5 @@ def test_keepalive_exception_after_connection_loss_schedules_immediate_recovery_
 
     asyncio.run(hub._keepalive_tick())
 
-    assert hub.stats["register_failures"] == before + 1
+    assert hub.stats["register_failures"] == before + (0 if use_udp else 1)
     assert started == ([] if use_udp else [True])

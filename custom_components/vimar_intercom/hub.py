@@ -1258,7 +1258,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # by _fail_tls_writer) instead of competing with a parallel REGISTER.
         _LOGGER.warning("Door command failed (%s %s), retrying after re-register...", msg, code)
         try:
-            reg_ok = await self._register_or_join_reconnect()
+            reg_ok = await sip.do_register() if R.USE_LOCAL_UDP else await self._register_or_join_reconnect()
             if reg_ok:
                 ok2, msg2, code2, _ = await self._door_message(uri, body)
                 self.stats["last_door_result"] = msg2
@@ -2032,10 +2032,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._touch()
         except Exception as e:
             _LOGGER.error("Keepalive error: %s", e)
-            self.stats["register_failures"] += 1
+            if R.USE_LOCAL_UDP:
+                return
+            if not failed:
+                self.stats["register_failures"] += 1
             if (
-                not R.USE_LOCAL_UDP
-                and not self.call_active
+                not self.call_active
                 and not sip.registered
                 and not sip.reconnecting()
             ):

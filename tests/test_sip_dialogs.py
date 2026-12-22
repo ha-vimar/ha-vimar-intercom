@@ -1065,6 +1065,9 @@ def test_cloud_first_media_timeout_closes_silent_call_but_local_udp_does_not(mon
     assert asyncio.run(run_case(use_udp=False, sdp={"audio": {"port": 4000, "dir": "inactive"}})) == []
     assert asyncio.run(run_case(use_udp=False, sdp=refused_video_sdp)) == []
     assert asyncio.run(run_case(use_udp=False, sdp=rx_sdp)) == [True]
+    monkeypatch.setitem(sip.call_state, "incoming", True)
+    assert asyncio.run(run_case(use_udp=False, sdp=None)) == [True]
+    assert asyncio.run(run_case(use_udp=True, sdp=None)) == []
 
 
 def test_cloud_tls_send_enforces_write_deadline_and_recovers_only_failed_writer(monkeypatch):
@@ -1295,5 +1298,44 @@ def test_do_answer_incoming_tracks_answering_state_and_captures_early_ack_sdp(mo
         assert len(setup_calls) == 1
         assert setup_calls[0]["audio"]["port"] == 4000
         assert setup_calls[0]["video"]["port"] == 4002
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("peer_ends", [False, True])
+def test_answer_owns_dialog_during_200_write(rete, monkeypatch, peer_ends):
+    """Competing INVITEs cannot steal the pending offer or hide a crossed BYE."""
+    incoming = (
+        "INVITE sip:unit@example.invalid SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS example.invalid;branch=z9hG4bK-test\r\n"
+        "From: <sip:visitor@example.invalid>;tag=test\r\nTo: <sip:unit@example.invalid>\r\n"
+        "Call-ID: first\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    messages = []
+
+    async def send(msg):
+        messages.append(msg)
+        if msg.startswith("SIP/2.0 200") and "CSeq: 1 INVITE" in msg:
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(sip, "send", send)
+
+    async def scenario():
+        await sip.handle_incoming_invite(incoming)
+        answer = asyncio.create_task(sip.do_answer_incoming())
+        await asyncio.wait_for(entered.wait(), 1)
+        await sip.handle_incoming_invite(incoming.replace("first", "second"))
+        assert messages[-1].startswith("SIP/2.0 486")
+        assert sip.pending_incoming["cid"] == "first"
+        assert not (await asyncio.wait_for(sip.do_call(), 0.1))[0]
+        if peer_ends:
+            await sip.handle_incoming_bye(incoming.replace("INVITE", "BYE"))
+            assert messages[-1].startswith("SIP/2.0 200")
+        release.set()
+        assert (await answer)[0] is not peer_ends
+        assert sip.in_call is not peer_ends
+        assert not sip.answering()
 
     asyncio.run(scenario())

@@ -1442,7 +1442,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     if not registered:
         _LOGGER.error("do_call: NOT registered")
         return False, "Non registrato"
-    if in_call or calling:
+    if in_call or calling or answering():
         _LOGGER.error("do_call: already in call/calling")
         return False, "Già in chiamata"
     if ringing():
@@ -2244,7 +2244,7 @@ async def handle_incoming_invite(raw):
             await media.stop_media()
             await broadcast("call_ended", "Chiamata terminata (nessun media)")
 
-    if ringing() or in_call or calling:
+    if ringing() or answering() or in_call or calling:
         # Occupato (un'altra targa mentre questa squilla, o durante una chiamata):
         # 486 e basta. Prima sovrascriveva lo squillo in corso (che restava senza
         # risposta finale) e, in chiamata, finiva in un 603: un 6xx fa annullare al
@@ -2272,7 +2272,7 @@ async def handle_incoming_invite(raw):
         cseq=cseq, via_block=via_block, my_tag=my_tag,
         caller_uri=caller_uri, caller_tag=caller_tag, body=body,
         sdp=None, early=False, info_unsupported=False,
-        cancelled=False, cancelled_elsewhere=False,
+        cancelled=False, cancelled_elsewhere=False, peer_ended=False,
         # RFC 3261 §12.1.1 (UAS): remote target = Contact dell'INVITE, route set =
         # i suoi Record-Route nell'ordine in cui stanno.
         contact=_contact_uri(hdrs) or caller_uri, route_set=_route_set(hdrs),
@@ -2461,13 +2461,23 @@ async def _watch_call_media(cid: str) -> None:
     """Close an active call if panel RTP starts flowing and then stops dead for
     CALL_MEDIA_GAP_S (preventing a lost BYE from leaving HA stuck in_call=True),
     or if a confirmed cloud call with negotiated receive media never receives a
-    single RTP packet within CALL_FIRST_MEDIA_TIMEOUT_S."""
+    single RTP packet within CALL_FIRST_MEDIA_TIMEOUT_S. An offerless cloud
+    INVITE also needs the ACK SDP before any media can be set up."""
+    ack_wait = 0.0
     last, quiet, no_media = _rx_packets(), 0.0, 0.0
     try:
         while in_call and call_state.get("call_id") == cid:
             await asyncio.sleep(CALL_MEDIA_POLL_S)
             if not in_call or call_state.get("call_id") != cid:
                 return
+            if (not R.USE_LOCAL_UDP and call_state.get("incoming")
+                    and call_state.get("remote_sdp") is None):
+                ack_wait += CALL_MEDIA_POLL_S
+                if ack_wait >= CALL_FIRST_MEDIA_TIMEOUT_S:
+                    _LOGGER.warning("Missing delayed-offer ACK SDP, closing cloud call")
+                    await do_hangup()
+                    return
+                continue
             n = _rx_packets()
             if n == 0:
                 quiet = 0.0
@@ -2572,7 +2582,14 @@ async def do_answer_incoming():
             await broadcast("ring_ended", "Risposta non inviata")
             return False, f"Risposta non inviata: {e}"
 
-        if pending_incoming.get("cid") == p["cid"] and pending_incoming.get("cancelled"):
+        if not answering(p["cid"]) or pending_incoming.get("cid") != p["cid"]:
+            return False, "Chiamata terminata"
+        if pending_incoming.get("peer_ended"):
+            if p["early"]:
+                await media.stop_media()
+            await broadcast("ring_ended", "Chiamata terminata")
+            return False, "Chiamata terminata"
+        if pending_incoming.get("cancelled"):
             # Glare race: CANCEL arrived on our exact branch while send(200 OK)
             # awaited. Never enter in_call; tear down early media, send a BYE in
             # case the remote side accepted our crossed 200 OK, and tell the hub so
@@ -2641,6 +2658,9 @@ async def do_answer_incoming():
             else:
                 media.enable_tx()  # l'anteprima riceveva soltanto
 
+        # A BYE during asynchronous media setup has already ended this call.
+        if not in_call or call_state["call_id"] != p["cid"]:
+            return False, "Chiamata terminata"
         _start_call_media_watchdog(p["cid"])
         await broadcast("call_started", "Chiamata attiva!")
         # Ask for a keyframe without waiting for the INFO's answer: it is a round
@@ -2691,7 +2711,11 @@ async def handle_incoming_bye(raw):
     to_hdr = hdrs.get("to", "")
     cseq = hdrs.get("cseq", "1 BYE")
 
-    if cid != call_state["call_id"]:
+    # Record the peer's hangup before awaiting the reply on the same TLS lock.
+    crossed_answer = answering(cid) and not in_call
+    if crossed_answer:
+        pending_incoming["peer_ended"] = True
+    elif cid != call_state["call_id"]:
         # BYE di un dialogo che non è la nostra chiamata: non chiudere quella attiva.
         await send(
             f"SIP/2.0 481 Call/Transaction Does Not Exist\r\n"
@@ -2706,6 +2730,8 @@ async def handle_incoming_bye(raw):
         f"Call-ID: {cid}\r\nCSeq: {cseq}\r\n"
         f"Content-Length: 0\r\n\r\n")
 
+    if crossed_answer or cid != call_state["call_id"]:
+        return
     _LOGGER.info("BYE dal citofono (call %s) Reason=%s", cid[:24], hdrs.get("reason", "-"))
     if cid in _active_byes:
         _peer_closed_cids.add(cid)

@@ -249,7 +249,7 @@ class VimarDoorbell(Camera):
         self._tmmbr_pending: asyncio.Task | None = None
         self._tc_retry_task: asyncio.Task | None = None
         self._direct_rtp_event: asyncio.Event | None = None
-        self._retiring_procs: set = set()
+        self._retirements: dict = {}
         # Bumped when a call or ring ends (and at a new ring): media_handler's
         # video protocol is the same for every call, so this is what tells an
         # encoder of this call from one of the previous visitor.
@@ -258,6 +258,7 @@ class VimarDoorbell(Camera):
         # scaling stays enabled even after answer_on_open sends 200 OK (~1 ms
         # before _ensure_transcoder runs, when sip.ringing() is already False).
         self._ring_gen: int | None = None
+        self._ring_cid: str | None = None
         # HomeKit was turned off: nothing new may start.
         self._closed = False
         self.set_info_service(
@@ -329,23 +330,34 @@ class VimarDoorbell(Camera):
                     info["stopping"] = True
                     self._spawn(self._end_from_panel(info))
 
+    def _retire(self, stop) -> None:
+        """Keep the cleanup operation until it succeeds, even if cancelled
+        before its first step. Unload waits for it or retries it once."""
+        if not hasattr(self, "_retirements"):
+            self._retirements = {}
+        task = self._spawn(stop())
+        self._retirements[task] = stop
+
+        def done(t):
+            if not t.cancelled() and t.exception() is None:
+                self._retirements.pop(t, None)
+
+        task.add_done_callback(done)
+
     def _retire_proc(self, proc) -> None:
-        """Own a detached ffmpeg process until termination completes so unload
-        can never cancel its retirement task before stop_ffmpeg() runs."""
-        if proc is None:
-            return
-        retiring = getattr(self, "_retiring_procs", None)
-        if retiring is None:
-            retiring = self._retiring_procs = set()
-        retiring.add(proc)
+        self._retire(partial(stop_ffmpeg, proc))
 
-        async def _stop_owned() -> None:
-            try:
-                await stop_ffmpeg(proc)
-            finally:
-                retiring.discard(proc)
-
-        self._spawn(_stop_owned())
+    def _advance_generation(self) -> None:
+        """Take ownership of the old encoders before another call can start."""
+        self._call_gen += 1
+        self._cancel_pending_reconfigure()
+        self._cancel_transcoder_retry()
+        self._retire_stale_generation_sessions()
+        self._retire_standby()
+        tc, self._transcoder = self._transcoder, None
+        if tc is not None:
+            hkm.remove_video_sink(tc.feed, tc.video_proto)
+            self._retire(tc.stop)
 
     # ── ring ──
 
@@ -355,12 +367,13 @@ class VimarDoorbell(Camera):
             # Clear stale answer state from any previous call whose end event
             # was missed before this visitor rang.
             self._answered = False
-            if not hkm.video_ready(self._hub):
-                # A new visitor: an encoder left from the previous one is not
-                # reused, even if the end of that call was missed. Not while video
-                # flows: that is this visitor's, and open views read its encoder.
-                self._call_gen += 1
-                self._retire_stale_generation_sessions()
+            # A different dialog can already have 183 video when the ring
+            # callback runs. A repeated press in the same preview keeps it.
+            cid = sip.pending_incoming.get("cid") if sip.ringing() else None
+            previous = getattr(self, "_ring_cid", None)
+            if not hkm.video_ready(self._hub) or (cid and previous and cid != previous):
+                self._advance_generation()
+            self._ring_cid = cid
             self._ring_gen = self._call_gen
         self._char_ring.set_value(0)
         if self._char_ring_switch is not None:
@@ -369,15 +382,16 @@ class VimarDoorbell(Camera):
         if self._smooth:
             # Early media brings the video now: the encoder warms up while
             # whoever is at home picks up the phone.
-            self._spawn(self._prewarm())
+            self._spawn(self._prewarm(self._call_gen))
 
-    async def _prewarm(self) -> None:
+    async def _prewarm(self, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._call_gen
         waited = 0.0
-        while not hkm.video_ready(self._hub) and waited < 4.0 and not self._closed:
+        while gen == self._call_gen and not hkm.video_ready(self._hub) and waited < 4.0 and not self._closed:
             await asyncio.sleep(0.02)
             waited += 0.02
-        if hkm.video_ready(self._hub) and not self._closed:
-            gen = self._call_gen
+        if gen == self._call_gen and hkm.video_ready(self._hub) and not self._closed:
             tc = await self._ensure_transcoder()
             if (
                 tc is not None
@@ -410,7 +424,7 @@ class VimarDoorbell(Camera):
             return
         self._standby_transcoder = None
         hkm.remove_video_sink(standby.feed, standby.video_proto)
-        self._spawn(standby.stop())
+        self._retire(standby.stop)
 
     async def _prewarm_standby(self, gen: int) -> None:
         """Warm a cellular-tier (132 kbit/s, 480x360) ring encoder alongside
@@ -880,6 +894,7 @@ class VimarDoorbell(Camera):
         protocol cannot tell two calls apart. The call generation can: an
         encoder of an earlier call shows the previous visitor, and is replaced.
         """
+        gen = self._call_gen
         # If a cellular ring standby is currently mid-startup for this call and
         # matches the requested target while the primary encoder does not, wait
         # briefly OUTSIDE _transcoder_lock so it can publish and be promoted
@@ -933,7 +948,9 @@ class VimarDoorbell(Camera):
                     self._standby_wanted = False
 
         async with self._transcoder_lock:
-            gen = self._call_gen
+            if (self._closed or gen != self._call_gen
+                    or (session_info is not None and self._session_stale(session_info))):
+                return None
             tc = self._transcoder
             effective = self._effective_video_target(target)
             old_same_call: Transcoder | None = None
@@ -961,7 +978,7 @@ class VimarDoorbell(Camera):
                 self._transcoder = None
                 hkm.remove_video_sink(tc.feed, tc.video_proto)
                 await tc.stop()
-            if (self._closed or not (early or hkm.video_ready(self._hub))
+            if (self._closed or gen != self._call_gen or not (early or hkm.video_ready(self._hub))
                     or (early and not self._hub.call_coming)
                     or (session_info is not None and session_info.get("stopping"))):
                 # (early) The placed call already failed (a busy panel, #41's
@@ -1020,7 +1037,7 @@ class VimarDoorbell(Camera):
                             self._last_frame_gen = gen
                         self._migrate_transcoder_sinks(old_same_call, standby)
                         hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
-                        self._spawn(old_same_call.stop())
+                        self._retire(old_same_call.stop)
                         await asyncio.sleep(0)
                     _LOGGER.info(
                         "HomeKit: promoted warm standby transcoder (%dx%d@%dfps %dk)",
@@ -1028,7 +1045,7 @@ class VimarDoorbell(Camera):
                     )
                     return standby
                 hkm.remove_video_sink(standby.feed, standby.video_proto)
-                self._spawn(standby.stop())
+                self._retire(standby.stop)
             # Early, the call has not set its panel yet: the parameters of the
             # panel the view calls. Without them the encoder would miss the
             # first keyframe (seen right after a restart: picture at 3.6 s),
@@ -1106,7 +1123,7 @@ class VimarDoorbell(Camera):
                 # teardown begins right away (SIGTERM #1) without blocking the
                 # incoming view for ~192-251 ms waiting for ffmpeg to exit.
                 hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
-                self._spawn(old_same_call.stop())
+                self._retire(old_same_call.stop)
                 await asyncio.sleep(0)
             return tc
 
@@ -1118,7 +1135,7 @@ class VimarDoorbell(Camera):
         if tc is getattr(self, "_standby_transcoder", None):
             self._standby_transcoder = None
             hkm.remove_video_sink(tc.feed, tc.video_proto)
-            self._spawn(tc.stop())
+            self._retire(tc.stop)
             return
         if tc is not self._transcoder or self._closed:
             return
@@ -1143,7 +1160,7 @@ class VimarDoorbell(Camera):
             migrated += 1
         if (migrated or self._has_awaiting_tc_sessions(self._call_gen)) and self._smooth and not self._closed:
             self._schedule_transcoder_retry(self._call_gen)
-        self._spawn(tc.stop())
+        self._retire(tc.stop)
 
     def _cancel_pending_reconfigure(self) -> None:
         pending = getattr(self, "_tmmbr_pending", None)
@@ -1729,6 +1746,8 @@ class VimarDoorbell(Camera):
                         break
                     await asyncio.sleep(0.01)
                     waited += 0.01
+            if self._session_stale(session_info):
+                return None
             if tc and tc is self._transcoder and tc.running and tc.gop.has_keyframe:
                 _mark(session_info, "keyframe")
                 # No await until attached (see below).
@@ -2057,23 +2076,13 @@ class VimarDoorbell(Camera):
         ending the session stops the audio and frees the slot at once.
         """
         self._answered = False
-        self._call_gen += 1
-        self._clear_pre_answer_buffers()
-        self._cancel_pending_reconfigure()
-        self._cancel_transcoder_retry()
-        # Synchronously detach media sinks and mute bridges for all retired
-        # generation sessions before spawning async shutdown.
-        self._retire_stale_generation_sessions()
+        self._ring_cid = None
+        self._advance_generation()
         for info in list(self.sessions.values()):
             # Views still starting too: they would come up frozen and silent,
             # and keep their place among the hub's viewers.
             if ("proc" in info or info.get("starting")) and not info.get("stopping"):
                 self._spawn(self._end_from_panel(info))
-        # Always, not only when there is one: an encoder still starting is not
-        # in self._transcoder yet. The lock puts this stop after that start,
-        # and the generation bumped above makes that start give its encoder
-        # up, so the next call never inherits this call's encoder.
-        self._spawn(self._stop_transcoder())
 
     async def _end_from_panel(self, session_info) -> None:
         _LOGGER.info("HomeKit: the call ended, closing the view")
@@ -2095,10 +2104,13 @@ class VimarDoorbell(Camera):
         await asyncio.gather(
             *(self._close_session(info) for info in list(self.sessions.values())),
             return_exceptions=True)
-        retiring = list(getattr(self, "_retiring_procs", ()))
+        retiring = dict(getattr(self, "_retirements", {}))
         if retiring:
-            await asyncio.gather(*(stop_ffmpeg(p) for p in retiring), return_exceptions=True)
-            getattr(self, "_retiring_procs", set()).clear()
+            await asyncio.gather(*retiring, return_exceptions=True)
+            for task, stop in retiring.items():
+                if task.cancelled() or task.exception() is not None:
+                    await stop()
+                self._retirements.pop(task, None)
 
     async def stop_stream(self, session_info) -> None:
         await self._close_session(session_info)
@@ -2609,7 +2621,8 @@ async def async_setup_homekit(hass: HomeAssistant, entry: ConfigEntry, hub):
         # The notification and the QR link would otherwise outlive HomeKit.
         _hide_pairing(hass, entry.entry_id)
         for task in list(acc._tasks):
-            task.cancel()
+            if task not in getattr(acc, "_retirements", {}):
+                task.cancel()
         await acc.async_close_views()
         await acc._stop_transcoder()
         await driver.async_stop()

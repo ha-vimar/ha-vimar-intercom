@@ -3802,3 +3802,70 @@ def test_external_answer_tx_ready_and_stale_answer_completion(acc, monkeypatch):
     a._hub.async_answer = replaced
     asyncio.run(a._answer("Talk"))
     assert not cleared
+
+
+def test_old_teardown_cannot_stop_next_calls_encoder(transcoding):
+    a = transcoding
+
+    async def scenario():
+        old = await a._ensure_transcoder()
+        a.on_video_ended()
+        # No scheduling gap between the end event and the new startup.
+        new = await a._ensure_transcoder()
+        await _drain_tasks(a)
+        assert old.stopped and new.running and a._transcoder is new
+        assert new.feed in a.sinks
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
+def test_unload_before_standby_retirement_starts(transcoding, monkeypatch):
+    a = transcoding
+    _ringing(monkeypatch, a)
+
+    async def scenario():
+        await a._prewarm_standby(a._call_gen)
+        standby = a._standby_transcoder
+        a._retire_standby()
+        for task in list(a._tasks):
+            task.cancel()
+        await a.async_close_views()
+        assert standby.stopped and standby.feed not in a.sinks
+
+    asyncio.run(scenario())
+
+
+def test_new_sip_dialog_with_fast_early_video_invalidates_previous_snapshot(acc, monkeypatch):
+    a, _, _ = acc
+    _ringing(monkeypatch, a)
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    monkeypatch.setattr(hk.hkm, "last_frame", lambda: None)
+    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 0)
+    monkeypatch.setitem(hk.sip.pending_incoming, "cid", "first")
+    a.ring()
+    a._last_frame, a._last_frame_gen = b"previous", a._call_gen
+    a.ring()
+    assert asyncio.run(a.async_get_snapshot({})) == b"previous"
+    # Missed end and 183 media already flowing before the ring callback.
+    monkeypatch.setitem(hk.sip.pending_incoming, "cid", "second")
+    a.ring()
+    assert asyncio.run(a.async_get_snapshot({})) == hk.hkm.IDLE_IMAGE
+
+
+def test_encoder_waiter_cannot_retire_next_calls_standby(transcoding):
+    a = transcoding
+
+    async def scenario():
+        tc = await a._ensure_transcoder()
+        async with a._transcoder_lock:
+            info = {"call_gen": a._call_gen}
+            waiter = asyncio.create_task(a._ensure_transcoder(info))
+            await asyncio.sleep(0)
+            info["stopping"] = True
+        assert await waiter is None
+        assert a._transcoder is tc
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())

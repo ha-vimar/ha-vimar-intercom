@@ -766,7 +766,7 @@ class VimarDoorbell(Camera):
 
     def _cancel_transcoder_retry(self) -> None:
         task = getattr(self, "_tc_retry_task", None)
-        if task is not None and not task.done():
+        if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
         self._tc_retry_task = None
 
@@ -847,7 +847,11 @@ class VimarDoorbell(Camera):
                     "HomeKit: retrying video transcoder (attempt %d/%d)",
                     attempt, len(delays),
                 )
-                tc = await self._ensure_transcoder()
+                try:
+                    tc = await self._ensure_transcoder()
+                except OSError as err:
+                    _LOGGER.warning("HomeKit: encoder restart failed: %s", err)
+                    continue
                 if tc is None or not tc.running or gen != self._call_gen or self._closed:
                     continue
                 waited = 0.0
@@ -1646,9 +1650,12 @@ class VimarDoorbell(Camera):
         session_info["call_gen"] = self._call_gen
         pending_ring_video = bool(
             session_info.get("ring_no_early")
-            and not self._answer_on_open
-            and sip.ringing()
-            and not self._hub.in_call
+            and (
+                (sip.ringing() and not self._hub.in_call)
+                or sip.answering()
+                or (self._hub.in_call and sip.call_state.get("incoming")
+                    and sip.call_state.get("remote_sdp") is None)
+            )
             and not hkm.video_ready(self._hub)
             and not hkm.video_negotiated(self._hub)
         )
@@ -1894,8 +1901,12 @@ class VimarDoorbell(Camera):
             if not hkm.gop_has_keyframe():
                 self._spawn(sip.send_keyframe_request())
             target = session_info.get("v_target") or _video_target(stream_config)
-            tc = (await self._ensure_transcoder(session_info, target=target)
-                  if self._smooth else None)
+            try:
+                tc = (await self._ensure_transcoder(session_info, target=target)
+                      if self._smooth else None)
+            except OSError as err:
+                _LOGGER.warning("HomeKit: ring encoder unavailable, using direct video: %s", err)
+                tc = None
             if tc:
                 waited = 0.0
                 while waited < KEYFRAME_WAIT:
@@ -1935,9 +1946,14 @@ class VimarDoorbell(Camera):
                 session_info["video_detach"] = lambda v=video: hkm.remove_video_sink(v.on_live)
                 if self._smooth:
                     session_info["awaiting_tc"] = True
-                    if self._transcoder is None:
+                    # The first IDR callback may have run while we were
+                    # waiting for a decodable panel GOP.
+                    current = self._transcoder
+                    if current is None or not current.running:
                         self._schedule_transcoder_retry(self._call_gen)
-                _LOGGER.info("HomeKit: upgraded 180-ring placeholder to direct video")
+                    else:
+                        self._on_transcoder_keyframe(current)
+                _LOGGER.info("HomeKit: replaced 180-ring placeholder with panel video")
             if proc is not None:
                 self._retire_proc(proc)
         except asyncio.CancelledError:

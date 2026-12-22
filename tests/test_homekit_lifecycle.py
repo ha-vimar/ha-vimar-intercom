@@ -3869,3 +3869,44 @@ def test_encoder_waiter_cannot_retire_next_calls_standby(transcoding):
         await a._stop_transcoder()
 
     asyncio.run(scenario())
+
+
+def test_late_offerless_ack_on_open_survives_encoder_spawn_errors(transcoding, acc, monkeypatch):
+    a, _, gate = acc
+    _ringing(monkeypatch, a)
+    a._answer_on_open = True
+    a._hub.video_active = False
+    monkeypatch.setitem(hk.sip.pending_incoming, "active", True)
+    monkeypatch.setitem(hk.sip.pending_incoming, "early", False)
+    monkeypatch.setitem(hk.sip.pending_incoming, "resp", "SIP/2.0 180 Ringing\r\n")
+    monkeypatch.setitem(hk.sip.call_state, "incoming", True)
+    monkeypatch.setitem(hk.sip.call_state, "remote_sdp", None)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda hub: hub.video_active)
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda hub: hub.video_active)
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 0.02)
+    monkeypatch.setattr(hk, "TRANSCODER_RETRY_DELAYS", (0.01, 0.01))
+    start = FakeTranscoder.start
+
+    async def flaky_start(tc, *args, **kwargs):
+        if len(FakeTranscoder.instances) < 3:
+            raise OSError("transient spawn failure")
+        return await start(tc, *args, **kwargs)
+
+    monkeypatch.setattr(FakeTranscoder, "start", flaky_start)
+
+    async def scenario():
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {"v_max_bitrate": 132})
+        assert info.get("placeholder_proc") is not None
+        a._hub.video_active = True
+        await asyncio.wait_for(info["video_upgrade_task"], 1)
+        assert info["awaiting_tc"] and info["video"].on_live in a.sinks
+        await asyncio.wait_for(_drain_tasks(a), 1)
+        assert info["video_tc"].max_bitrate == 132
+        assert all(tc.stopped for tc in FakeTranscoder.instances[:2])
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())

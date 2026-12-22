@@ -601,10 +601,12 @@ class TestFirstVoice:
         for _ in range(3):                        # 60 ms burst
             b._note_voice(self.frame(5000))
             clock[0] += 0.02
+        b._pre_answer_buf = audio.deque([self.frame(5000)])
         clock[0] += 2.0                           # 2 s gap with zero PCM frames
         for _ in range(3):                        # another 60 ms burst
             b._note_voice(self.frame(5000))
             clock[0] += 0.02
+        assert not b._pre_answer_buf
         assert fired == [], "separate bursts across a silent gap must reset accumulator"
 
 
@@ -1560,4 +1562,14 @@ class TestAudioBridgeHardening:
         del ap.tx_buf[:320]  # pacer drained 40 ms -> 960 B left
         bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
         asyncio.run(bridge._pump_pcm())
-        assert len(ap.tx_buf) == 1280  # capped cleanly at pre-answer watermark, never dropped to 1120 mid-burst
+        assert len(ap.tx_buf) == 1440  # all nine frames retained
+
+        # The 120 ms trigger itself fits the Hub cap. A 60 ms burst can
+        # arrive before the first pacer tick and must preserve the first word.
+        ap.tx_buf.clear()
+        bridge._pre_answer_buf.extend([loud] * 6)
+        assert bridge.flush_pre_answer() == 6
+        other = struct.pack("<160h", *([1000, -1000] * 80))
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([other * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert ap.tx_buf == audio.media.ulaw_encode(loud * 6 + other * 3)

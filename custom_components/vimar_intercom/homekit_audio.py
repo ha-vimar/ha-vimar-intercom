@@ -663,13 +663,11 @@ class AudioBridge:
             self._emit_pcm_frame(frame, max_bytes=PRE_ANSWER_TX_MAX)
         ap = media.audio_proto
         queued = len(ap.tx_buf) if ap is not None else len(frames) * 160
-        if queued > normal_cap:
-            self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
-            self._pre_answer_drain_until = time.monotonic() + PRE_ANSWER_DRAIN_WINDOW_S
-            self._pre_answer_shrink_ticks = 0
-        else:
-            self._pre_answer_cap = 0
-            self._pre_answer_drain_until = 0.0
+        # Even when 120 ms fits the Home Hub's 140 ms cap, the next
+        # 60 ms burst can arrive before the first pacer tick.
+        self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
+        self._pre_answer_drain_until = time.monotonic() + PRE_ANSWER_DRAIN_WINDOW_S
+        self._pre_answer_shrink_ticks = 0
         return len(frames)
 
     def _forward_live_pcm(self, frame: bytes, *, burst_remaining_ulaw: int = 0) -> None:
@@ -701,9 +699,6 @@ class AudioBridge:
         # so the pacer drains back toward normal_cap with zero clipped speech.
         if media.rms(frame) < HOMEKIT_VOICE_RMS:
             self._pre_answer_cap = max(normal_cap, min(cap, queued))
-            if queued <= normal_cap:
-                self._pre_answer_cap = 0
-                self._pre_answer_drain_until = 0.0
             return
         post_need = min(PRE_ANSWER_TX_MAX, queued + frame_ulaw + burst_remaining_ulaw)
         now = time.monotonic()
@@ -717,7 +712,7 @@ class AudioBridge:
                 cap = max(normal_cap, cap - 160)
             self._pre_answer_shrink_ticks = ticks
         else:
-            cap = max(normal_cap, min(cap, max(post_need, normal_cap)))
+            cap = max(normal_cap, post_need)
         self._pre_answer_cap = cap
         self._emit_pcm_frame(frame, max_bytes=cap)
 
@@ -829,6 +824,7 @@ class AudioBridge:
             # stitch two brief noise blips seconds apart into 120 ms of speech.
             self._loud_ms = 0
             self._quiet_ms = 0
+            self.clear_pre_answer()
         self._last_voice_at = now
         if media.rms(frame) >= HOMEKIT_VOICE_RMS:
             self._loud_ms += PCM_FRAME_MS

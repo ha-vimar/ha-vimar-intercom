@@ -510,11 +510,14 @@ class VimarDoorbell(Camera):
             ok, msg = await self._hub.async_answer()
         finally:
             self._answering = False
+        if gen != self._call_gen:
+            # The next visitor may already have buffered speech.
+            return
         if not ok:
             _LOGGER.warning("HomeKit: answering failed: %s", msg)
             self._clear_pre_answer_buffers()
             return
-        if gen != self._call_gen or not self._hub.in_call:
+        if not self._hub.in_call:
             # The ring ended or transitioned while async_answer() was in flight:
             # do not mark a later ring as answered or hang up an unrelated call.
             self._clear_pre_answer_buffers()
@@ -554,10 +557,12 @@ class VimarDoorbell(Camera):
         - 'deliver': current generation with a valid TX-enabled audio target."""
         if self._session_stale(session_info):
             return "discard"
-        if sip.ringing() or sip.answering() or self._answering:
-            return "hold"
+        # A non-HomeKit answer may fire the only TX-ready notification
+        # inside enable_tx(), before SIP releases its answering flag.
         if self._hub.in_call:
             return "deliver" if media.audio_tx_ready() else "hold"
+        if sip.ringing() or sip.answering() or self._answering:
+            return "hold"
         return "discard"
 
     def _clear_pre_answer_buffers(self) -> None:

@@ -3779,3 +3779,26 @@ def test_combined_sip_offerless_180_answer_ack_flushes_real_talk_bridge_and_upgr
         await _drain_tasks(a)
 
     asyncio.run(scenario())
+
+
+def test_external_answer_tx_ready_and_stale_answer_completion(acc, monkeypatch):
+    a, _, _ = acc
+    monkeypatch.setattr(hk.sip, "answering", lambda: True)
+    monkeypatch.setattr(media, "audio_proto", SimpleNamespace(remote_addr=("127.0.0.1", 1), tx_enabled=True))
+    a._hub.in_call = True
+    # enable_tx fires the only callback while SIP is still completing an HA answer.
+    assert a._session_talk_mode({"call_gen": 0}) == "deliver"
+
+    a._hub.in_call = False
+    monkeypatch.setattr(hk.sip, "ringing", lambda: True)
+    cleared = []
+
+    async def replaced():
+        a._call_gen += 1
+        bridge = SimpleNamespace(clear_pre_answer=lambda: cleared.append(True))
+        a.sessions["new"] = {"bridge": bridge, "call_gen": a._call_gen}
+        return False, "ended"
+
+    a._hub.async_answer = replaced
+    asyncio.run(a._answer("Talk"))
+    assert not cleared

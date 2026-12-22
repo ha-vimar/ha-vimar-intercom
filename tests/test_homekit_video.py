@@ -775,13 +775,101 @@ def test_switch_source_compresses_replacement_gop_keeps_seq_nack_and_sends_sr(ri
     loop.run_until_complete(asyncio.sleep(0.05))
     assert dv.stats["nack_we_had"] == 1 and dv.stats["retransmitted"] == 1
 
-    # Empty switch_source([]) followed by a new SSRC continues seq/ts smoothly.
+    # Empty switch_source([]) across a 1.5 s interruption advances RTP clock by
+    # bounded elapsed wall time (matching SR extrapolation, not fixed 6000 ticks).
     prev_last_seq = dv._last_seq
     prev_last_ts = dv._last_ts
-    at(201.0, dv.switch_source, [], [])
-    at(201.05, dv.on_live, panel(42, 77777, IDR_A, marker=True, ssrc=0x3333))
-    empty_rtp, _ = received()
-    assert len(empty_rtp) >= 1
+    prev_mono = dv._last_pkt_mono
+    at(prev_mono + 0.05, dv.switch_source, [], [])
+    # No premature SR before replacement packet arrives.
+    _, mid_rtcp = received()
+    assert mid_rtcp == []
+    at(prev_mono + 1.5, dv.on_live, panel(42, 77777, IDR_A, marker=True, ssrc=0x3333))
+    empty_rtp, empty_rtcp = received()
+    assert len(empty_rtp) == 1
+    assert any(r[1] == 200 for r in empty_rtcp)
     assert ((seq(empty_rtp[-1]) - prev_last_seq) & 0xFFFF) == 1
-    assert ((ts(empty_rtp[-1]) - prev_last_ts) & 0xFFFFFFFF) == video._FRAME_TICKS
+    assert ((ts(empty_rtp[-1]) - prev_last_ts) & 0xFFFFFFFF) == round(1.5 * 90000)
+
+
+def test_switch_source_rejects_late_opening_sps_pps_and_preserves_srtp_uniqueness_across_wrap(
+    monkeypatch,
+):
+    """H2: Across 16-bit sequence wraparound with a synthetic STAP-A prefix,
+    late opening SPS/PPS packets arriving with panel_seq < backlog[0] must be
+    dropped BEFORE SRTP encryption (never colliding with the prefix or prior
+    stream indices), while legitimate missing middle fragments still recover
+    and a single persistent SRTP receiver decrypts every packet cleanly."""
+    import base64
+    import os
+    import socket
+
+    from custom_components.vimar_intercom import homekit_media as hkm
+    from custom_components.vimar_intercom.srtp import SRTPContext
+
+    key_b64 = base64.b64encode(os.urandom(30)).decode()
+    phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    phone.bind(("127.0.0.1", 0))
+    phone.setblocking(False)
+    ours = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ours.bind(("127.0.0.1", 0))
+    ours.setblocking(False)
+
+    async def scenario():
+        dv = video.DirectVideo(ours, phone.getsockname(), key_b64, SSRC, PT)
+        # Position outgoing sequence right at the 16-bit wrap boundary (65534).
+        dv._seq_off = (65534 - 10) & 0xFFFF
+        await dv.open()
+        dv.begin([panel(10, 90000, IDR_A, marker=True, ssrc=0x1111)], [])
+        assert dv._last_seq == 65534
+
+        # Replacement GOP has panel_seq 10 and 12 (missing middle fragment 11)
+        # plus synthetic STAP-A prefix (outgoing 65535 -> wrap -> 0, 2).
+        idr0 = panel(10, 5000, IDR_A, ssrc=0x2222)
+        idr2 = panel(12, 5000, IDR_B, marker=True, ssrc=0x2222)
+        stap = hkm._stap_a(SPS, PPS, idr0)
+        dv.switch_source([idr0, idr2], [stap])
+        assert dv._last_seq == 2
+        orig_65535 = dv._sent[65535]
+        orig_65534 = dv._sent[65534]
+
+        # Late opening SPS (seq 9 -> would collide with prefix 65535) and
+        # PPS (seq 8 -> would collide with prior stream 65534) MUST be dropped.
+        dv.on_live(panel(9, 5000, SPS, ssrc=0x2222))
+        dv.on_live(panel(8, 5000, PPS, ssrc=0x2222))
+        # Duplicate of already-sent seq 10 (outgoing 0) MUST also be dropped.
+        dv.on_live(idr0)
+        assert dv.stats["late_dropped"] == 3
+        assert dv._sent[65535] == orig_65535
+        assert dv._sent[65534] == orig_65534
+
+        # Legitimate missing fragment seq 11 (outgoing 1) STILL recovers!
+        dv.on_live(panel(11, 5000, P1, ssrc=0x2222))
+        # Next live frame seq 13 (outgoing 3) flows normally.
+        dv.on_live(panel(13, 11000, P2, marker=True, ssrc=0x2222))
+
+        # Single persistent SRTPContext decrypts EVERY emitted RTP packet with
+        # zero replay rejections and strictly unique outgoing sequence numbers.
+        rx = SRTPContext(key_b64)
+        out_seqs: list[int] = []
+        while True:
+            try:
+                raw = phone.recv(4096)
+            except BlockingIOError:
+                break
+            if video.is_rtcp(raw):
+                continue
+            plain = rx.unprotect(raw)
+            assert plain is not None, "SRTP receiver rejected packet (index reuse / replay!)"
+            out_seqs.append(seq(plain))
+
+        assert out_seqs == [65534, 65535, 0, 2, 1, 3]
+        assert len(set(out_seqs)) == len(out_seqs)
+        await dv.stop()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        phone.close()
+        ours.close()
 

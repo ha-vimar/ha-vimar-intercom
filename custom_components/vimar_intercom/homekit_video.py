@@ -101,6 +101,10 @@ class DirectVideo:
         self._anchor: tuple[int, int] | None = None
         self._last_ts: int | None = None
         self._last_seq: int | None = None
+        # Per-source minimum outgoing sequence floor (set after synthetic prefix
+        # or source switch) so late opening packets from before the source start
+        # can never reuse an already-encrypted SRTP packet index.
+        self._source_min_seq: int | None = None
         self._last_wall = 0.0
         self._last_pkt_mono: float | None = None
         # Stream minimum-delay wall-clock baseline (our_ts, monotonic_s):
@@ -160,8 +164,13 @@ class DirectVideo:
                     k += 1
             for i, pkt in enumerate(prefix):
                 # The prefix (SPS+PPS that we add) goes right before it.
-                self._send(pkt, self._ts_map[_ts(pkt)],
-                           (first_seq + self._seq_off - len(prefix) + i) & 0xFFFF)
+                self._send(
+                    pkt, self._ts_map[_ts(pkt)],
+                    (first_seq + self._seq_off - len(prefix) + i) & 0xFFFF,
+                    allow_prefix=True,
+                )
+            if prefix:
+                self._source_min_seq = (first_seq + self._seq_off) & 0xFFFF
             for pkt in backlog:
                 self._send(pkt, self._ts_map[_ts(pkt)])
             last = backlog[-1]
@@ -225,7 +234,16 @@ class DirectVideo:
                     self._ts_map[panel_ts] = (base_ts + k) & _MASK32
                     k += 1
             for i, pkt in enumerate(prefix):
-                self._send(pkt, self._ts_map[_ts(pkt)], (prefix_base + i) & 0xFFFF)
+                self._send(
+                    pkt, self._ts_map[_ts(pkt)],
+                    (prefix_base + i) & 0xFFFF,
+                    allow_prefix=True,
+                )
+            # Fence the new source's outgoing sequence space at backlog[0] so
+            # late opening packets (e.g. reordered SPS/PPS with panel_seq <
+            # backlog[0]) can never collide with synthetic prefix or prior-stream
+            # SRTP indices.
+            self._source_min_seq = (first_seq + self._seq_off) & 0xFFFF
             for pkt in backlog:
                 self._send(pkt, self._ts_map[_ts(pkt)])
             last = backlog[-1]
@@ -235,9 +253,11 @@ class DirectVideo:
             self._clock_base_ts = self._last_ts
             self._clock_base_at = self._last_pkt_mono
             self.stats["backlog"] += len(packets)
+            self._send_sr()
         else:
             # Switching before the new source has a cached GOP: fence off the
-            # old SSRC and let the first arriving live packet anchor cleanly.
+            # old SSRC and defer the SR until the first replacement packet
+            # arrives and advances the RTP clock by bounded elapsed wall time.
             if prev_ssrc is not None:
                 self._old_ssrc = prev_ssrc
                 self._old_until = now + OLD_STREAM_GRACE
@@ -247,7 +267,6 @@ class DirectVideo:
             self._clock_base_ts = None
             self._clock_base_at = None
 
-        self._send_sr()
         if self._sr_task is None:
             self._sr_task = asyncio.get_running_loop().create_task(self._sr_loop())
 
@@ -364,11 +383,21 @@ class DirectVideo:
         if self._panel_ssrc is not None:
             self._old_ssrc, self._old_until = self._panel_ssrc, time.monotonic() + OLD_STREAM_GRACE
         self._panel_ssrc = _ssrc(packet)
-        next_ts = (self._ts_base if self._last_ts is None
-                   else (self._last_ts + _FRAME_TICKS) & _MASK32)
+        if self._last_ts is None:
+            next_ts = self._ts_base
+        else:
+            now = time.monotonic()
+            elapsed_ticks = (
+                round(max(0.0, now - self._last_pkt_mono) * _VIDEO_CLOCK)
+                if self._last_pkt_mono is not None else _FRAME_TICKS
+            )
+            step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, elapsed_ticks))
+            next_ts = (self._last_ts + step) & _MASK32
         self._anchor = (_ts(packet), next_ts)
         if self._last_seq is not None:
-            self._seq_off = (self._last_seq + 1 - _seq(packet)) & 0xFFFF
+            next_seq = (self._last_seq + 1) & 0xFFFF
+            self._seq_off = (next_seq - _seq(packet)) & 0xFFFF
+            self._source_min_seq = next_seq
         self._ts_map.clear()
         self._panel_max_seq = None
         self._clock_base_ts = None
@@ -389,7 +418,8 @@ class DirectVideo:
             if self.stats["upstream_missing"]:
                 self.stats["upstream_missing"] -= 1
 
-    def _send(self, packet: bytes, our_ts: int, our_seq: int | None = None) -> None:
+    def _send(self, packet: bytes, our_ts: int, our_seq: int | None = None,
+              *, allow_prefix: bool = False) -> None:
         if self._tr is None:
             return
         if our_seq is None:
@@ -397,6 +427,23 @@ class DirectVideo:
         payload = rtp_payload(packet)
         if not payload:
             return
+        if not allow_prefix:
+            # Guarantee unique SRTP packet indices across source migrations,
+            # synthetic prefixes, and late opening SPS/PPS packets before
+            # invoking SRTP AES-CTR encryption (protect).
+            if self._source_min_seq is not None:
+                if _signed16(our_seq - self._source_min_seq) < 0:
+                    self.stats["late_dropped"] += 1
+                    return
+                if (self._last_seq is not None
+                        and _signed16(self._last_seq - self._source_min_seq) > SENT_KEEP * 2):
+                    self._source_min_seq = None
+            if our_seq in self._sent:
+                self.stats["late_dropped"] += 1
+                return
+            if self._last_seq is not None and _signed16(our_seq - self._last_seq) < -SENT_KEEP:
+                self.stats["late_dropped"] += 1
+                return
         rtp = (bytes([0x80, (packet[1] & 0x80) | self._pt])
                + struct.pack("!HII", our_seq, our_ts, self._ssrc) + payload)
         srtp = self._srtp.protect(rtp)

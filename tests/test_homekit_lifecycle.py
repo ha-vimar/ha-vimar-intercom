@@ -3292,16 +3292,22 @@ def test_180_ring_talk_mode_skips_video_wait_and_upgrades_placeholder_after_answ
 def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre_answer(
     transcoding, acc, monkeypatch,
 ):
-    """Standby cellular prewarm runs with snapshots=False, preserves the
-    retiring primary encoder's concealed JPEG on promotion until frame_grabber
-    produces a newer frame, and _answer() flushes/clears pre-answer Talk
-    buffers on success/failure."""
+    """M7 + H4: Standby cellular prewarm runs with snapshots=False, preserves
+    the retiring primary encoder's concealed JPEG on promotion and returns it
+    IMMEDIATELY (0 ms wait, NOT 3 s SNAPSHOT_WAIT) until frame_grabber produces
+    a newer frame, and 3-state talk_mode holds across unanswered / offerless
+    answer until media._notify_tx_ready() flushes buffered audio."""
+    import time as _time
+
     a, _procs, gate = acc
     ringing = [True]
     monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
-    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 0.05)
+    # Keep real SNAPSHOT_WAIT = 3.0 s to prove preserved standby JPEG returns immediately!
+    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 3.0)
     grabber = [None]
     monkeypatch.setattr(hk.hkm, "last_frame", lambda: grabber[0])
+    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
+    monkeypatch.setattr(media, "audio_proto", ap)
     a._hub.in_call = False
     a._hub.video_active = True
 
@@ -3314,7 +3320,7 @@ def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre
         assert standby is not None and standby.snapshots is False
 
         # Cellular viewer promotes video-only standby: primary's ring JPEG is
-        # preserved for the current generation while frame_grabber catches up.
+        # returned immediately (not waiting 3 s) while frame_grabber catches up.
         gate["open"] = asyncio.Event()
         gate["open"].set()
         info = session()
@@ -3324,22 +3330,35 @@ def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre
         })
         await _drain_tasks(a)
         assert a._transcoder is standby
+        t0 = _time.monotonic()
         assert await a.async_get_snapshot({}) == b"concealed_ring_jpeg"
+        assert _time.monotonic() - t0 < 0.2, "must not pay 3 s SNAPSHOT_WAIT for preserved JPEG"
         # Once frame_grabber delivers a live frame, snapshot prefers the live one.
         grabber[0] = b"fresh_live_jpeg"
         assert await a.async_get_snapshot({}) == b"fresh_live_jpeg"
 
-        # Pre-answer Talk buffer flush on successful answer and clear on failed answer.
+        # 3-state talk_mode: holds during ring AND after offerless answer until
+        # media._notify_tx_ready() signals audio_proto.remote_addr + tx_enabled!
         bridge = FakeBridge.instances[0]
         events = []
         bridge.flush_pre_answer = lambda: events.append("flush")
         bridge.clear_pre_answer = lambda: events.append("clear")
-        assert callable(bridge.pre_answer_check)
-        assert bridge.pre_answer_check() is True
+        assert bridge.talk_mode() == "hold"
 
+        ringing[0] = False
+        await a._answer("Talk", expected_gen=a._call_gen)  # ringing already False -> set True to answer
+        ringing[0] = True
         await a._answer("Talk", expected_gen=a._call_gen)
-        assert events == ["flush"]
-        assert bridge.pre_answer_check() is False
+        ringing[0] = False
+        assert bridge.talk_mode() == "hold", "offerless in_call without audio_tx_ready still holds"
+
+        # ACK SDP sets up audio TX -> talk_mode flips to 'deliver' and _notify_tx_ready flushes!
+        ap.remote_addr = ("192.0.2.1", 4000)
+        ap.tx_enabled = True
+        assert bridge.talk_mode() == "deliver"
+        before_notify = len(events)
+        media._notify_tx_ready()
+        assert len(events) == before_notify + 1 and events[-1] == "flush"
 
         # Failed answer clears any pre-answer buffer instead of leaking it.
         a._answered = False
@@ -3351,7 +3370,409 @@ def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre
 
         monkeypatch.setattr(a._hub, "async_answer", fail_answer)
         await a._answer("Talk", expected_gen=a._call_gen)
-        assert events == ["flush", "clear"]
+        assert events[-1] == "clear"
+
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_180_ring_placeholder_survives_delayed_200ok_send_and_unload_kills_retired_proc(
+    transcoding, acc, monkeypatch,
+):
+    """H3 + M3:
+    1) During a delayed 200 OK send (ringing=False, in_call=False,
+       call_coming=False, sip.answering()=True), _upgrade_ring_video() MUST stay
+       alive and upgrade the placeholder once ACK delivers video.
+    2) If unload cancels the placeholder retirement task before its first step,
+       async_close_views() still terminates the owned retiring process."""
+    a, procs, gate = acc
+    _ringing(monkeypatch, a)
+    a._hub.video_active = False
+    a._hub.call_coming = False
+    video_ready = [False]
+    answering_flag = [False]
+    ringing_flag = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing_flag[0])
+    monkeypatch.setattr(hk.sip, "answering", lambda _cid=None: answering_flag[0])
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: video_ready[0])
+    monkeypatch.setitem(hk.sip.pending_incoming, "active", True)
+    monkeypatch.setitem(hk.sip.pending_incoming, "early", False)
+    monkeypatch.setitem(hk.sip.pending_incoming, "resp", "SIP/2.0 180 Ringing\r\n")
+
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        })
+        placeholder_proc = info["placeholder_proc"]
+        assert placeholder_proc is not None
+
+        # Simulate transient 200 OK send window: ringing=False, in_call=False,
+        # call_coming=False, ONLY sip.answering()=True for 60 ms (3 poll ticks).
+        ringing_flag[0] = False
+        answering_flag[0] = True
+        a._hub.in_call = False
+        a._hub.call_coming = False
+        await asyncio.sleep(0.06)
+        assert info.get("video_upgrade_task") is not None and not info["video_upgrade_task"].done()
+
+        # 200 OK completes and ACK delivers video -> placeholder upgrades!
+        answering_flag[0] = False
+        a._hub.in_call = True
+        a._hub.video_active = True
+        video_ready[0] = True
+        for _ in range(50):
+            if info.get("video_tc") is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert info.get("video_tc") is a._transcoder
+        assert info.get("placeholder_proc") is None
+
+        # M3: Simulate an unstarted retirement task cancelled on unload:
+        # _retire_proc keeps ownership so async_close_views() terminates it!
+        unstarted = FakeProc()
+        a._retire_proc(unstarted)
+        for task in list(a._tasks):
+            task.cancel()  # cancel BEFORE the retirement task runs its first step!
+        assert unstarted.returncode is None
+        await a.async_close_views()
+        assert unstarted.returncode is not None, "unload must terminate retired placeholder proc"
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_delayed_first_rtp_and_zero_migrated_crash_recover_cellular_transcoder(
+    transcoding, acc, monkeypatch,
+):
+    """H5:
+    1) When SDP negotiated video but first RTP arrives after VIDEO_WAIT, the
+       session still sets awaiting_tc=True and recovers to the 132k transcoder
+       once delayed RTP arrives.
+    2) If a transcoder exits mid-call before producing its first IDR (0
+       migrated transcoded sinks, 1 awaiting_tc direct session), recovery still
+       schedules and promotes the waiting session."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 0.02)
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 0.02)
+    monkeypatch.setattr(hk, "TRANSCODER_RETRY_DELAYS", (0.02, 0.05))
+    video_ready = [False]
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: True)
+
+    async def scenario():
+        # Part 1: delayed first RTP after VIDEO_WAIT.
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        })
+        assert info.get("awaiting_tc") is True
+        assert a._transcoder is None
+        # Keep waiting while video_ready is still False (retry loop must NOT give up!).
+        await asyncio.sleep(0.08)
+        assert a._transcoder is None
+
+        # Delayed RTP finally arrives -> transcoder starts and promotes!
+        video_ready[0] = True
+        FakeVideo.instances[0].on_first_packet()
+        for _ in range(50):
+            if a._transcoder is not None and info.get("video_tc") is a._transcoder:
+                break
+            await asyncio.sleep(0.01)
+        tc1 = a._transcoder
+        assert tc1 is not None and tc1.max_bitrate == 132
+        assert info.get("video_tc") is tc1
+
+        # Part 2: encoder exits with 0 attached video_tc sinks while a view has awaiting_tc=True.
+        info.pop("video_tc", None)
+        info["awaiting_tc"] = True
+        a._on_transcoder_exit(tc1)
+        assert a._transcoder is None
+        for _ in range(50):
+            if a._transcoder is not None and info.get("video_tc") is a._transcoder:
+                break
+            await asyncio.sleep(0.01)
+        tc2 = a._transcoder
+        assert tc2 is not None and tc2 is not tc1 and info.get("video_tc") is tc2
+
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_generation_bump_detaches_old_media_synchronously_and_standby_wait_propagates_cancel(
+    transcoding, acc, monkeypatch,
+):
+    """H6 + M2 + M7:
+    1) Both on_video_ended() and a ring() generation bump (after a missed end
+       event) detach old-generation video sinks and mute old bridges synchronously
+       BEFORE any async teardown runs.
+    2) Cancelling a viewer awaiting an in-flight standby propagates CancelledError
+       instead of swallowing it and spawning a leaked transcoder.
+    3) An answered incoming call (_ring_gen == _call_gen, in_call=True,
+       ringing=False) with no frame yet still returns IDLE_IMAGE rather than
+       leaking the previous visitor's _last_frame."""
+    a, _procs, gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    ringing = [False]
+    video_ready = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    monkeypatch.setattr(hk.hkm, "last_frame", lambda: None)
+    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 0.04)
+
+    async def scenario():
+        # H6: direct view opened on gen 0; ring() bumps gen to 1 -> synchronous detach!
+        a._smooth = False
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {})
+        old_video = FakeVideo.instances[0]
+        old_bridge = FakeBridge.instances[0]
+        assert old_video.on_live in a.sinks
+        assert old_bridge.talk_mode() in ("hold", "deliver")
+
+        # Missed end event: new ring arrives with video_ready=False -> gen bumps 0 -> 1.
+        a._hub.in_call = False
+        video_ready[0] = False
+        ringing[0] = True
+        a.ring()
+        # Synchronously (no await!) old sink is detached and talk_mode is 'discard'.
+        assert old_video.on_live not in a.sinks
+        assert old_bridge.muted is True
+        assert old_bridge.talk_mode() == "discard"
+        await _drain_tasks(a)
+
+        # M7: answered incoming call (_ring_gen == _call_gen) never leaks prior visitor!
+        a._last_frame = b"previous visitor"
+        a._last_frame_gen = a._call_gen - 1
+        ringing[0] = False
+        a._hub.in_call = True
+        assert await a.async_get_snapshot({}) == hk.hkm.IDLE_IMAGE
+
+        # M2: cancelling _ensure_transcoder() while awaiting in-flight standby propagates cancel!
+        a._smooth = True
+        a._hub.in_call = False
+        video_ready[0] = True
+        ringing[0] = True
+        a.sessions = {}
+        FakeTranscoder.instances.clear()
+        lan_tc = await a._ensure_transcoder()
+        assert lan_tc is not None
+        FakeTranscoder.gate = asyncio.Event()
+        a._standby_task_gen = a._call_gen
+        a._standby_task = a._spawn(a._prewarm_standby(a._call_gen))
+        await asyncio.sleep(0.01)
+        before_count = len(FakeTranscoder.instances)
+
+        waiter = asyncio.create_task(a._ensure_transcoder(
+            target={"max_bitrate": 132, "max_width": 480, "max_height": 360, "max_fps": 15},
+        ))
+        await asyncio.sleep(0.01)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert len(FakeTranscoder.instances) == before_count, "cancelled viewer must not spawn new tc"
+
+        FakeTranscoder.gate.set()
+        FakeTranscoder.gate = None
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_combined_sip_offerless_180_answer_ack_flushes_real_talk_bridge_and_upgrades_video(
+    transcoding, acc, monkeypatch,
+):
+    """End-to-end integration of production sip.do_answer_incoming(),
+    sip._process_request(ACK), media._notify_tx_ready(), real AudioBridge
+    pre-answer buffering, and VimarDoorbell 180-ring placeholder upgrade with
+    controlled async barriers (exercises H3 + H4 + M3 without mocking the
+    answer/flush glue)."""
+    import base64
+    import struct
+
+    from custom_components.vimar_intercom import homekit_audio as hka
+
+    a, _procs, gate = acc
+    sip = hk.sip
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    # Restore real sip.ringing (the acc fixture stubs it to False).
+    monkeypatch.setattr(
+        sip, "ringing",
+        lambda cid=None: bool(sip.pending_incoming["active"])
+        and (cid is None or sip.pending_incoming["cid"] == cid),
+    )
+    video_ready = [False]
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: video_ready[0])
+    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
+    monkeypatch.setattr(media, "audio_proto", ap)
+
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+
+    async def fake_sip_send(msg):
+        if msg.startswith("SIP/2.0 200 OK"):
+            send_entered.set()
+            await release_send.wait()
+
+    async def fake_setup_media(remote, *_args):
+        ap.remote_addr = ("192.0.2.10", remote["audio"]["port"])
+        ap.tx_enabled = True
+        media._notify_tx_ready()
+
+    async def noop_async(*_a, **_k):
+        pass
+
+    monkeypatch.setattr(sip, "send", fake_sip_send)
+    monkeypatch.setattr(sip.media, "setup_media", fake_setup_media)
+    monkeypatch.setattr(sip, "broadcast", noop_async)
+    monkeypatch.setattr(sip, "send_keyframe_request", noop_async)
+    monkeypatch.setattr(sip, "_start_call_media_watchdog", lambda _cid: None)
+
+    # Wire real Hub properties backed by real sip state.
+    a._hub.video_active = False
+    a._hub.in_call = False
+    a._hub.call_coming = False
+
+    async def real_async_answer():
+        ok, msg = await sip.do_answer_incoming()
+        a._hub.in_call = sip.in_call
+        return ok, msg
+
+    monkeypatch.setattr(a._hub, "async_answer", real_async_answer)
+
+    # Use real AudioBridge (with socket start stubbed) so _pump_pcm + flush_pre_answer run for real.
+    bridges: list[hka.AudioBridge] = []
+
+    class LiveAudioBridge(hka.AudioBridge):
+        encoder_port = 9
+
+        async def start(self):
+            bridges.append(self)
+
+        def prewarm_talk(self):
+            pass
+
+        async def stop(self):
+            self._stopping = True
+            self.clear_pre_answer()
+
+    monkeypatch.setattr(hk, "AudioBridge", LiveAudioBridge)
+
+    ack_sdp = (
+        "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=panel\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n"
+        "m=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n"
+    )
+    ack_msg = (
+        "ACK sip:u@192.0.2.1:5070 SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bKack9\r\n"
+        "From: <sip:55001@vimar.test>;tag=c1\r\n"
+        "To: <sip:u@vimar.test>;tag=m1\r\n"
+        "Call-ID: cid-e2e-180\r\n"
+        "CSeq: 1 ACK\r\n"
+        "Content-Type: application/sdp\r\n"
+        f"Content-Length: {len(ack_sdp)}\r\n\r\n{ack_sdp}"
+    )
+    loud = struct.pack("<160h", *([4000, -4000] * 80))
+
+    class OnceStdout:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        async def read(self, _n):
+            d, self._data = self._data, b""
+            return d
+
+    async def scenario():
+        sip.pending_incoming.update({
+            "active": True,
+            "early": False,
+            "cid": "cid-e2e-180",
+            "via_block": "Via: SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bKinv9\r\n",
+            "from_hdr": "<sip:55001@vimar.test>;tag=c1",
+            "to_hdr": "<sip:u@vimar.test>",
+            "cseq": "1 INVITE",
+            "my_tag": "m1",
+            "caller_uri": "sip:55001@vimar.test",
+            "caller_tag": "c1",
+            "contact": "sip:55001@192.0.2.10:5061",
+            "route_set": [],
+            "body": "",
+            "sdp": None,
+            "resp": "SIP/2.0 180 Ringing\r\n",
+            "cancelled": False,
+            "cancelled_elsewhere": False,
+        })
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = session()
+        info["a_srtp_key"] = base64.b64encode(b"\x11" * 30).decode()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        })
+        bridge = bridges[0]
+
+        # Caller speaks 120 ms (6 loud 20 ms frames) then pauses: voice gate
+        # triggers real sip.do_answer_incoming(), which suspends in send(200 OK).
+        bridge._talk_proc = SimpleNamespace(stdout=OnceStdout(loud * 6))
+        await bridge._pump_pcm()
+        await asyncio.wait_for(send_entered.wait(), 1.0)
+
+        # Transient 200 OK send window: ringing=False, in_call=False, answering=True.
+        assert sip.ringing() is False and sip.in_call is False and sip.answering("cid-e2e-180") is True
+        await asyncio.sleep(0.05)  # > 2 upgrade-watcher polls
+        assert info.get("video_upgrade_task") is not None and not info["video_upgrade_task"].done()
+        assert len(bridge._pre_answer_buf) == 6 and len(ap.tx_buf) == 0
+
+        # 200 OK finishes, in_call=True, still awaiting ACK SDP -> buffer STILL held!
+        release_send.set()
+        for _ in range(50):
+            if sip.in_call:
+                break
+            await asyncio.sleep(0.01)
+        assert sip.in_call is True and a._answered is True
+        assert len(bridge._pre_answer_buf) == 6 and len(ap.tx_buf) == 0
+
+        # Delayed-offer ACK arrives -> setup_media enables TX -> buffer flushes
+        # automatically even though the user stopped speaking!
+        ack_tasks = []
+        await sip._process_request(ack_msg, lambda c, _n: ack_tasks.append(asyncio.create_task(c)))
+        await asyncio.gather(*ack_tasks)
+        assert len(bridge._pre_answer_buf) == 0
+        assert len(ap.tx_buf) == 6 * 160, "all 120 ms flushed intact (>640 B LAN cap) on ACK media setup"
+
+        # Panel video starts flowing -> placeholder upgrades onto 132k transcoder!
+        a._hub.video_active = True
+        video_ready[0] = True
+        for _ in range(50):
+            if info.get("video_tc") is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert info.get("video_tc") is a._transcoder
+        assert a._transcoder.max_bitrate == 132
+        assert info.get("placeholder_proc") is None
 
         await a.stop_stream(info)
         await a._stop_transcoder()

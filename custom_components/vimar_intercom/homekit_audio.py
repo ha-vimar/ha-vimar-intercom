@@ -72,6 +72,7 @@ HOMEKIT_VOICE_WALL_GAP_S = 0.35
 PRE_ANSWER_MAX_FRAMES = 12
 PRE_ANSWER_TX_MAX = PRE_ANSWER_MAX_FRAMES * 160   # 1920 B (240 ms of 8 kHz μ-law)
 PRE_ANSWER_DRAIN_WINDOW_S = 2.0
+PRE_ANSWER_SHRINK_EVERY = 10  # step down 160 B every 10 frames (200 ms) past drain window
 # ffmpeg binds the ports of an SDP input on every address unless told
 # otherwise (the RTCP port did, on ffmpeg 8.1). Our inputs only ever come
 # from this host.
@@ -252,11 +253,16 @@ class AudioBridge:
         # Called once, as the first audio packet leaves for the phone (the
         # view's timeline).
         self.on_first_audio = None
-        # Optional zero-arg predicate returning True while waiting for an
-        # incoming ring to be answered (buffers opening Talk speech locally).
+        # Optional 3-state predicate returning "hold" (dialog negotiating /
+        # audio TX not ready yet), "deliver" (current generation + audio TX
+        # ready), or "discard" (closing or stale call generation).
+        self.talk_mode = None
+        # Legacy boolean predicate kept for isolated unit tests.
         self.pre_answer_check = None
         self._pre_answer_buf: deque[bytes] = deque(maxlen=PRE_ANSWER_MAX_FRAMES)
+        self._pre_answer_cap = 0
         self._pre_answer_drain_until = 0.0
+        self._pre_answer_shrink_ticks = 0
         self._voice_fired = False
         self._loud_ms = 0
         self._quiet_ms = 0
@@ -593,7 +599,26 @@ class AudioBridge:
         buf_q = getattr(self, "_pre_answer_buf", None)
         if buf_q is not None:
             buf_q.clear()
+        self._pre_answer_cap = 0
         self._pre_answer_drain_until = 0.0
+        self._pre_answer_shrink_ticks = 0
+
+    def _uses_media_send_audio(self) -> bool:
+        return (
+            self._on_pcm is media.send_audio
+            or (isinstance(self._on_pcm, functools.partial) and self._on_pcm.func is media.send_audio)
+        )
+
+    def _resolve_talk_mode(self) -> str:
+        if getattr(self, "_stopping", False):
+            return "discard"
+        mode_fn = getattr(self, "talk_mode", None)
+        if mode_fn is not None:
+            return mode_fn()
+        check = getattr(self, "pre_answer_check", None)
+        if check is not None and check():
+            return "hold"
+        return "deliver"
 
     def _normal_tx_cap(self) -> int:
         if isinstance(self._on_pcm, functools.partial) and self._on_pcm.func is media.send_audio:
@@ -615,19 +640,86 @@ class AudioBridge:
 
     def flush_pre_answer(self) -> int:
         """Release buffered pre-answer Talk speech into the intercom TX queue
-        once the ring is answered, returning the number of frames flushed."""
-        if getattr(self, "_stopping", False):
+        once the same dialog has a valid transmit-enabled audio destination.
+
+        Keeps buffering while talk_mode is 'hold' (or media TX is not ready yet,
+        e.g. offerless 180 Ringing awaiting ACK SDP), clears on 'discard', and
+        returns the number of frames flushed."""
+        mode = self._resolve_talk_mode()
+        if mode == "discard":
             self.clear_pre_answer()
+            return 0
+        if mode == "hold":
+            return 0
+        if self._uses_media_send_audio() and not media.audio_tx_ready():
             return 0
         buf_q = getattr(self, "_pre_answer_buf", None)
         if not buf_q:
             return 0
         frames = list(buf_q)
         buf_q.clear()
+        normal_cap = self._normal_tx_cap()
         for frame in frames:
             self._emit_pcm_frame(frame, max_bytes=PRE_ANSWER_TX_MAX)
-        self._pre_answer_drain_until = time.monotonic() + PRE_ANSWER_DRAIN_WINDOW_S
+        ap = media.audio_proto
+        queued = len(ap.tx_buf) if ap is not None else len(frames) * 160
+        if queued > normal_cap:
+            self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
+            self._pre_answer_drain_until = time.monotonic() + PRE_ANSWER_DRAIN_WINDOW_S
+            self._pre_answer_shrink_ticks = 0
+        else:
+            self._pre_answer_cap = 0
+            self._pre_answer_drain_until = 0.0
         return len(frames)
+
+    def _forward_live_pcm(self, frame: bytes, *, burst_remaining_ulaw: int = 0) -> None:
+        """Forward one live 20 ms PCM frame while draining any pre-answer burst
+        smoothly without clipping at the normal-cap boundary (including across
+        multi-frame 60 ms HomeHub bursts)."""
+        cap = getattr(self, "_pre_answer_cap", 0)
+        if cap <= 0:
+            self._emit_pcm_frame(frame)
+            return
+        normal_cap = self._normal_tx_cap()
+        ap = media.audio_proto
+        frame_ulaw = len(frame) // 2
+        if ap is None:
+            self._pre_answer_cap = 0
+            self._pre_answer_drain_until = 0.0
+            self._emit_pcm_frame(frame)
+            return
+        queued = len(ap.tx_buf)
+        # Restore the normal cap only when POST-ENQUEUE occupancy for the
+        # entire current decoded burst fits within normal_cap, so neither a
+        # 20 ms LAN frame at 640 B nor a 60 ms HomeHub burst at 960 B clips.
+        if queued + frame_ulaw + burst_remaining_ulaw <= normal_cap:
+            self._pre_answer_cap = 0
+            self._pre_answer_drain_until = 0.0
+            self._emit_pcm_frame(frame)
+            return
+        # Drop quiet inter-word frames while excess pre-answer backlog remains
+        # so the pacer drains back toward normal_cap with zero clipped speech.
+        if media.rms(frame) < HOMEKIT_VOICE_RMS:
+            self._pre_answer_cap = max(normal_cap, min(cap, queued))
+            if queued <= normal_cap:
+                self._pre_answer_cap = 0
+                self._pre_answer_drain_until = 0.0
+            return
+        post_need = min(PRE_ANSWER_TX_MAX, queued + frame_ulaw + burst_remaining_ulaw)
+        now = time.monotonic()
+        drain_until = getattr(self, "_pre_answer_drain_until", 0.0)
+        if now >= drain_until:
+            # Continuous speech past the drain window: reduce the temporary cap
+            # gradually (160 B / 200 ms) instead of an abrupt cliff.
+            ticks = getattr(self, "_pre_answer_shrink_ticks", 0) + 1
+            if ticks >= PRE_ANSWER_SHRINK_EVERY:
+                ticks = 0
+                cap = max(normal_cap, cap - 160)
+            self._pre_answer_shrink_ticks = ticks
+        else:
+            cap = max(normal_cap, min(cap, max(post_need, normal_cap)))
+        self._pre_answer_cap = cap
+        self._emit_pcm_frame(frame, max_bytes=cap)
 
     def _from_encoder(self, data: bytes, addr) -> None:
         """Street → phone: from the encoding ffmpeg to the phone, encrypted."""
@@ -777,8 +869,11 @@ class AudioBridge:
                     self._note_voice(frame)
                     if getattr(self, "_stopping", False):
                         return
-                    check = getattr(self, "pre_answer_check", None)
-                    if check is not None and check():
+                    mode = self._resolve_talk_mode()
+                    if mode == "discard":
+                        self.clear_pre_answer()
+                        continue
+                    if mode == "hold":
                         buf_q = getattr(self, "_pre_answer_buf", None)
                         if buf_q is None:
                             buf_q = self._pre_answer_buf = deque(maxlen=PRE_ANSWER_MAX_FRAMES)
@@ -786,17 +881,7 @@ class AudioBridge:
                         continue
                     if getattr(self, "_pre_answer_buf", None):
                         self.flush_pre_answer()
-                    drain_until = getattr(self, "_pre_answer_drain_until", 0.0)
-                    if drain_until > 0.0:
-                        now = time.monotonic()
-                        ap = media.audio_proto
-                        if now >= drain_until or (ap is not None and len(ap.tx_buf) <= self._normal_tx_cap()):
-                            self._pre_answer_drain_until = 0.0
-                            self._emit_pcm_frame(frame)
-                        else:
-                            self._emit_pcm_frame(frame, max_bytes=PRE_ANSWER_TX_MAX)
-                    else:
-                        self._emit_pcm_frame(frame)
+                    self._forward_live_pcm(frame, burst_remaining_ulaw=(len(buf) // PCM_FRAME) * 160)
         except asyncio.CancelledError:
             pass
         except Exception:  # noqa: BLE001

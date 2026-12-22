@@ -1445,15 +1445,21 @@ class TestAudioBridgeHardening:
         assert bridge.on_first_audio is None
 
     def test_pre_answer_buffer_preserves_opening_word_on_lan_and_restores_cap(self, monkeypatch):
-        """While ringing (pre_answer_check=True), opening Talk frames are
-        buffered locally (up to 240 ms) so the 120 ms voice gate never loses
-        40+ ms to the 80 ms LAN TX cap; once answered, all buffered speech
-        flushes intact and normal 80 ms capping resumes once tx_buf drains."""
-        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_buf=bytearray())
+        """H4 + M1:
+        - While negotiating (talk_mode='hold' OR audio_proto has no remote_addr/
+          tx_enabled yet, e.g. offerless 180 awaiting ACK SDP), flush_pre_answer()
+          retains buffered speech instead of discarding it into a disabled queue.
+        - Once audio TX is ready, all buffered frames flush intact (>640 B LAN cap).
+        - At the exact 640 B boundary, post-enqueue checking avoids clipping 20 ms.
+        - Quiet inter-word frames shrink backlog silently; continuous loud speech
+          past the drain window reduces cap gradually instead of abruptly.
+        - Stale call generation (talk_mode='discard') clears and drops PCM."""
+        ap = types.SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
         monkeypatch.setattr(audio.media, "audio_proto", ap)
-        ringing = [True]
+        mode = ["hold"]
         voices: list[bool] = []
         loud = struct.pack("<160h", *([4000, -4000] * 80))
+        quiet = b"\x00" * 320
 
         class ChunkedStdout:
             def __init__(self, chunks):
@@ -1469,40 +1475,89 @@ class TestAudioBridgeHardening:
         bridge.on_first_audio = None
         bridge._voice_fired, bridge._loud_ms, bridge._quiet_ms = False, 0, 0
         bridge._last_voice_at = None
-        bridge.pre_answer_check = lambda: ringing[0]
+        bridge.talk_mode = lambda: mode[0]
         bridge._pre_answer_buf = audio.deque(maxlen=audio.PRE_ANSWER_MAX_FRAMES)
+        bridge._pre_answer_cap = 0
         bridge._pre_answer_drain_until = 0.0
+        bridge._pre_answer_shrink_ticks = 0
         bridge.stats = {"pcm_frames": 0}
 
         # 8 loud 20 ms frames (160 ms) arrive while ringing: voice gate triggers
-        # at 120 ms and all 160 ms stay buffered locally (tx_buf untouched).
+        # at 120 ms and all 160 ms stay buffered locally.
         bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 8]))
         asyncio.run(bridge._pump_pcm())
         assert voices == [True]
         assert len(ap.tx_buf) == 0
         assert len(bridge._pre_answer_buf) == 8
 
-        # Ring answered: flush preserves all 8 frames (1280 B > 640 B LAN cap).
-        ringing[0] = False
+        # H4: Even if mode flips to 'deliver' before ACK SDP populates remote_addr
+        # and tx_enabled, flush_pre_answer() refuses to discard into an unready queue!
+        mode[0] = "deliver"
+        assert bridge.flush_pre_answer() == 0
+        assert len(bridge._pre_answer_buf) == 8
+        assert len(ap.tx_buf) == 0
+
+        # ACK SDP sets remote_addr + tx_enabled=True -> flush preserves all 8 frames!
+        ap.remote_addr = ("192.0.2.1", 4000)
+        ap.tx_enabled = True
         assert bridge.flush_pre_answer() == 8
         assert len(ap.tx_buf) == 8 * 160
         assert bridge.stats["pcm_frames"] == 8
 
-        # Next live frame while still draining does NOT truncate back to 640 B.
+        # M1 boundary: pacer drains down to EXACTLY 640 B (normal_cap); appending
+        # the next 160 B loud frame must NOT clip 20 ms (post-enqueue = 800 B)!
+        del ap.tx_buf[:4 * 160]
+        assert len(ap.tx_buf) == 640
         bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud]))
         asyncio.run(bridge._pump_pcm())
-        assert len(ap.tx_buf) == 9 * 160
+        assert len(ap.tx_buf) == 800
 
-        # Once the pacer drains tx_buf, normal 80 ms (640 B) LAN cap resumes.
-        ap.tx_buf.clear()
-        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 6]))
+        # M1 silence shrink: quiet inter-word frame is skipped while excess backlog
+        # exists (pacer drains 160 B without adding 160 B of silence).
+        before_frames = bridge.stats["pcm_frames"]
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([quiet]))
         asyncio.run(bridge._pump_pcm())
-        assert len(ap.tx_buf) == audio.media._TX_MAX
+        assert len(ap.tx_buf) == 800 and bridge.stats["pcm_frames"] == before_frames
 
-        # Failed answer / gen change clears any buffered frames cleanly.
-        ringing[0] = True
+        # Once pacer drains to 480 B (480 + 160 = 640 <= normal_cap), normal cap resumes.
+        del ap.tx_buf[:2 * 160]
+        assert len(ap.tx_buf) == 480
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 640 and bridge._pre_answer_cap == 0
+
+        # M1 gradual reduction past drain window on continuous non-stop speech.
+        bridge._pre_answer_cap = 1280
+        bridge._pre_answer_drain_until = 0.0
+        bridge._pre_answer_shrink_ticks = 0
+        ap.tx_buf[:] = b"\xaa" * 1280
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 10]))
+        asyncio.run(bridge._pump_pcm())
+        assert bridge._pre_answer_cap == 1120, "stepped down gradually by 160 B, not abrupt drop to 640"
+
+        # H6 stale generation ('discard') clears buffer and drops PCM without forwarding.
+        mode[0] = "hold"
         bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
         asyncio.run(bridge._pump_pcm())
         assert len(bridge._pre_answer_buf) == 3
-        bridge.clear_pre_answer()
+        mode[0] = "discard"
+        ap.tx_buf.clear()
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 2]))
+        asyncio.run(bridge._pump_pcm())
         assert len(bridge._pre_answer_buf) == 0
+        assert len(ap.tx_buf) == 0
+
+        # 60 ms HomeHub burst schedule (tx_cap=1120 B): flushing 8 frames (1280 B),
+        # draining 1 burst (480 B -> 800 B), and receiving a 60 ms burst (3 frames)
+        # preserves speech cleanly without clipping at the 1120 B boundary.
+        mode[0] = "hold"
+        bridge._on_pcm = audio.functools.partial(audio.media.send_audio, max_bytes=audio.media.tx_cap_for(60))
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 8]))
+        asyncio.run(bridge._pump_pcm())
+        mode[0] = "deliver"
+        assert bridge.flush_pre_answer() == 8
+        assert len(ap.tx_buf) == 1280
+        del ap.tx_buf[:320]  # pacer drained 40 ms -> 960 B left
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 1280  # capped cleanly at pre-answer watermark, never dropped to 1120 mid-burst

@@ -48,6 +48,10 @@ HANGUP_SETTLE = 6.0
 # to 5 s for the answer to its BYE, which the cloud relay never sends. A view
 # waits only this long after the local end, not for that answer.
 HANGUP_LOCAL_SETTLE = 0.5
+# Cloud only: the longest a view opening while the SIP connection is being
+# re-established waits for it. A connection attempt still running after that
+# goes on by itself.
+RECONNECT_VIEW_WAIT = 4.0
 # Upper bound for the whole automatic hang-up, BYE answer included.
 HANGUP_BYE_TIMEOUT = 8.0
 # Local UDP only (#41, #44): a panel that has just ended a call can swallow the
@@ -654,6 +658,58 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # then "No response" in the Home app without a line in the log.
         if self._call_in_view:
             return True
+        if self._auto_call_paused(reflex_guard):
+            return False
+        if not sip.registered and await self._wait_cloud_reconnect():
+            # Up to RECONNECT_VIEW_WAIT went by: everything decided above may
+            # have changed, and nothing below awaits any more.
+            if self._stream_viewers == 0:
+                _LOGGER.info("The viewer left during the SIP reconnect: no call")
+                return False
+            if self._call_in_view:    # another view called, or a ring came in
+                return True
+            if self._auto_call_paused(reflex_guard):
+                return False
+
+        if sip.registered:
+            self._auto_called = True
+            self._auto_gen += 1
+            # Fire auto-call as background task — don't block the HTTP response
+            self._spawn(self._do_auto_call(self._auto_gen), "auto-call")
+            return True
+        return False
+
+    async def _wait_cloud_reconnect(self) -> bool:
+        """Wait for a cloud reconnect already running. False: nothing to wait for.
+
+        A view opened in the second or two after the cloud dropped the
+        connection used to fail at once, and the Home app shows that as "No
+        response". On local UDP nothing changes: there "reconnecting" means a
+        REGISTER the Tab does not answer, and waiting would not help.
+        """
+        if R.USE_LOCAL_UDP or not sip.reconnecting():
+            return False
+        started = time.monotonic()
+        try:
+            # reconnect() joins the running attempt and shields it: neither
+            # this timeout nor a viewer who leaves cancels it.
+            await asyncio.wait_for(sip.reconnect(), RECONNECT_VIEW_WAIT)
+        except asyncio.CancelledError:
+            # Ours (the viewer left): the caller gives the viewer back. Or the
+            # reconnect's own (integration unloading): just no registration.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+        except Exception as err:  # noqa: BLE001 - TimeoutError included
+            _LOGGER.debug("SIP reconnect while a view waits: %s", err or type(err).__name__)
+        _LOGGER.info("SIP reconnect in progress: the view waited %.1fs (%s)",
+                     time.monotonic() - started,
+                     "registered" if sip.registered else "not registered")
+        return True
+
+    def _auto_call_paused(self, reflex_guard: bool) -> bool:
+        """A view opening now must not place a call: the ring was just answered
+        elsewhere, or this is a reflex reopening right after a call."""
         now = time.monotonic()
         if now - self._ring_elsewhere_at < RING_ELSEWHERE_SETTLE:
             _LOGGER.info(
@@ -661,18 +717,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 "skipping auto-call to avoid interrupting that call",
                 now - self._ring_elsewhere_at,
             )
-            return False
+            return True
         if (reflex_guard and self._viewers_left_at >= self._auto_ended_at
                 and now - self._auto_ended_at < AUTO_CALL_COOLDOWN):
             _LOGGER.info("Stream riaperto subito dopo la fine del precedente: "
                          "riconnessione, niente auto-call")
-            return False
-
-        if sip.registered:
-            self._auto_called = True
-            self._auto_gen += 1
-            # Fire auto-call as background task — don't block the HTTP response
-            self._spawn(self._do_auto_call(self._auto_gen), "auto-call")
             return True
         return False
 

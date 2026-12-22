@@ -398,8 +398,13 @@ def _resolve_sip_targets(proxy: str, default_port: int) -> list[tuple[str, int]]
     return targets
 
 
+# When the current cloud TLS connection was opened (time.monotonic()), None when
+# there is none or _reconnect() has already taken it into account.
+_tls_connected_at: float | None = None
+
+
 async def connect():
-    global reader, writer, lock, _udp_sock, _udp_target, MY_IP
+    global reader, writer, lock, _udp_sock, _udp_target, MY_IP, _tls_connected_at
     # In the executor: in cloud mode the UDP connect() resolves the proxy's
     # name first, a blocking DNS lookup that takes seconds when the network is
     # down (Home Assistant starting before the router), and this runs at every
@@ -498,6 +503,7 @@ async def connect():
             _LOGGER.warning(
                 "SIP TLS connected WITHOUT certificate verification (%s): the "
                 "link is encrypted but the proxy is not authenticated", cert_error)
+        _tls_connected_at = time.monotonic()
         _LOGGER.info("SIP TLS connected")
 
 
@@ -544,7 +550,8 @@ def reset_state() -> None:
     lock = asyncio.Lock()
     _answering_cid = None
     _pending_ack_sdp = None
-    global granted_expiry, registered_at, last_register_code
+    global granted_expiry, registered_at, last_register_code, _tls_connected_at
+    _tls_connected_at = None
     cancel_reconnect()
     _cancel_call_media_watchdog()
     for task in list(_background):
@@ -583,12 +590,31 @@ def reset_state() -> None:
     DEVICES.forget_bindings()
 
 
+# A cloud connection up at least this long was a good one: its first reconnect
+# attempt goes out after RECONNECT_FAST_S instead of 2 s.
+RECONNECT_STABLE_S = 30.0
+RECONNECT_FAST_S = 0.1
+
+
 async def _reconnect():
-    """Reconnect / re-register with exponential backoff."""
+    """Reconnect / re-register with exponential backoff.
+
+    Cloud only: when a connection that had held for RECONNECT_STABLE_S drops,
+    the first attempt is almost immediate. Until we are registered again no
+    ring arrives and no view can call. The 2 s are for a link that flaps, and
+    one that drops again within RECONNECT_STABLE_S still gets them. Local UDP
+    has no connection to lose: its delays are unchanged."""
+    global _tls_connected_at
     _set_registered(False)
-    delays = [2, 4, 8, 16, 32]
+    delays: list[float] = [2, 4, 8, 16, 32]
+    if not R.USE_LOCAL_UDP:
+        # Once per connection: if all the attempts fail, the next round has no
+        # connection behind it and starts from 2 s again.
+        up_since, _tls_connected_at = _tls_connected_at, None
+        if up_since is not None and time.monotonic() - up_since >= RECONNECT_STABLE_S:
+            delays[0] = RECONNECT_FAST_S
     for attempt, delay in enumerate(delays, 1):
-        _LOGGER.warning("SIP reconnect attempt %d/%d in %ds...", attempt, len(delays), delay)
+        _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
         try:
             if R.USE_LOCAL_UDP:
@@ -1015,9 +1041,15 @@ async def reader_task():
             raise
         except Exception as e:
             _LOGGER.error("SIP reader error: %s, reconnecting...", e)
+            old = reader
             await _reconnect_from_reader()
             buf = b""
-            await asyncio.sleep(2)
+            # The pause is against spinning on a dead connection. On a new one
+            # it only kept us from reading the answer to the REGISTER that
+            # _reconnect() has just sent: a dropped link (RST, TCP_USER_TIMEOUT)
+            # came back 2 s later than one closed by the server.
+            if reader is old:
+                await asyncio.sleep(2)
             continue
 
 

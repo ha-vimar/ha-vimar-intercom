@@ -1037,6 +1037,10 @@ def test_cloud_first_media_timeout_closes_silent_call_but_local_udp_does_not(mon
     assert sip._has_negotiated_rx_media(None) is False
     assert sip._has_negotiated_rx_media({"audio": {"port": 4000, "dir": "inactive"}}) is False
     assert sip._has_negotiated_rx_media({"audio": {"port": 4000, "dir": "recvonly"}}) is False
+    assert sip._has_negotiated_rx_media({
+        "audio": {"port": 4000, "dir": "recvonly"},
+        "video": {"port": 5000, "dir": "sendrecv", "refused": True},
+    }) is False
     assert sip._has_negotiated_rx_media({"video": {"port": 5000, "dir": "sendonly"}}) is True
 
     async def run_case(use_udp: bool, sdp: dict):
@@ -1053,8 +1057,13 @@ def test_cloud_first_media_timeout_closes_silent_call_but_local_udp_does_not(mon
         return list(hung_up)
 
     rx_sdp = {"audio": {"port": 4000, "dir": "sendrecv"}}
+    refused_video_sdp = {
+        "audio": {"port": 4000, "dir": "recvonly"},
+        "video": {"port": 5000, "dir": "sendrecv", "refused": True},
+    }
     assert asyncio.run(run_case(use_udp=True, sdp=rx_sdp)) == []
     assert asyncio.run(run_case(use_udp=False, sdp={"audio": {"port": 4000, "dir": "inactive"}})) == []
+    assert asyncio.run(run_case(use_udp=False, sdp=refused_video_sdp)) == []
     assert asyncio.run(run_case(use_udp=False, sdp=rx_sdp)) == [True]
 
 
@@ -1126,5 +1135,165 @@ def test_cloud_tls_send_enforces_write_deadline_and_recovers_only_failed_writer(
         monkeypatch.setattr(sip, "writer", None)
         with pytest.raises(ConnectionError):
             await sip.send("OPTIONS sip:x SIP/2.0\r\n\r\n")
+
+    asyncio.run(scenario())
+
+
+def test_cloud_preauth_door_drain_timeout_returns_unconfirmed_and_no_queued_migration(monkeypatch):
+    """H1 + M5:
+    1) A pre-authenticated cloud gate MESSAGE whose bytes were written before
+       drain() times out must return DOOR_UNCONFIRMED with may_retry=False so
+       the hub never sends a duplicate door-open command.
+    2) A write queued behind lock contention on a failed writer must NOT
+       migrate onto a healthy replacement writer installed before lock release,
+       nor close that healthy replacement."""
+    from custom_components.vimar_intercom import hub as hub_mod
+
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(sip, "TLS_WRITE_TIMEOUT_S", 0.05)
+
+    class FakeWriter:
+        def __init__(self, stall: bool):
+            self.stall = stall
+            self.closed = False
+            self.written: list[bytes] = []
+
+        def is_closing(self):
+            return self.closed
+
+        def write(self, data: bytes):
+            self.written.append(data)
+
+        async def drain(self):
+            if self.stall:
+                await asyncio.sleep(5.0)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(sip, "_reconnect_started", lambda: asyncio.create_task(asyncio.sleep(0)))
+
+    async def scenario():
+        # Part 1 (H1): pre-authenticated door MESSAGE written, drain stalls.
+        monkeypatch.setattr(sip, "lock", asyncio.Lock())
+        w_stall = FakeWriter(stall=True)
+        monkeypatch.setattr(sip, "writer", w_stall)
+        sip._set_registered(True)
+        monkeypatch.setattr(
+            sip, "_proxy_challenge",
+            'Digest realm="vimar.test", nonce="n-preauth", qop="auth"',
+        )
+        ok, result, code, may_retry = await hub_mod.VimarIntercomHub._door_message(
+            "sip:55001@vimar.test", "OPEN_DOOR"
+        )
+        assert len(w_stall.written) == 1
+        assert b"Proxy-Authorization:" in w_stall.written[0]
+        assert ok is False
+        assert result == hub_mod.DOOR_UNCONFIRMED
+        assert code is None
+        assert may_retry is False
+        assert w_stall.closed is True
+
+        # Part 2 (M5): queued write bound to w_old must NOT write to or close w_new.
+        monkeypatch.setattr(sip, "lock", asyncio.Lock())
+        w_old = FakeWriter(stall=False)
+        w_new = FakeWriter(stall=False)
+        monkeypatch.setattr(sip, "writer", w_old)
+        await sip.lock.acquire()
+        queued = asyncio.create_task(sip.send("MESSAGE sip:x SIP/2.0\r\n\r\n"))
+        await asyncio.sleep(0.01)  # queued is now waiting on lock.acquire() with initial_writer=w_old
+        monkeypatch.setattr(sip, "writer", w_new)
+        sip.lock.release()
+        with pytest.raises(sip.TLSWriteNotSentError):
+            await queued
+        assert w_old.written == []
+        assert w_new.written == []
+        assert w_new.closed is False
+
+    asyncio.run(scenario())
+
+
+def test_do_answer_incoming_tracks_answering_state_and_captures_early_ack_sdp(monkeypatch):
+    """H3: While send(200 OK) is suspended after _close_ring(), sip.answering()
+    stays True (keeping hub.call_coming/call_active and HomeKit's 180-ring
+    placeholder watcher alive), and an early delayed-offer ACK carrying SDP is
+    captured and applied as soon as 200 OK finishes."""
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+    setup_calls = []
+
+    async def fake_send(msg):
+        if msg.startswith("SIP/2.0 200 OK"):
+            send_entered.set()
+            await release_send.wait()
+
+    async def fake_setup_media(remote, *_a):
+        setup_calls.append(remote)
+
+    async def fake_broadcast(*_a):
+        pass
+
+    async def fake_kf():
+        pass
+
+    monkeypatch.setattr(sip, "send", fake_send)
+    monkeypatch.setattr(sip.media, "setup_media", fake_setup_media)
+    monkeypatch.setattr(sip, "broadcast", fake_broadcast)
+    monkeypatch.setattr(sip, "send_keyframe_request", fake_kf)
+
+    ack_sdp = (
+        "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=panel\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n"
+        "m=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n"
+    )
+    ack_msg = (
+        "ACK sip:u@192.0.2.1:5070 SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bKack1\r\n"
+        "From: <sip:55001@vimar.test>;tag=caller1\r\n"
+        "To: <sip:u@vimar.test>;tag=mytag1\r\n"
+        "Call-ID: cid-offerless-180\r\n"
+        "CSeq: 1 ACK\r\n"
+        "Content-Type: application/sdp\r\n"
+        f"Content-Length: {len(ack_sdp)}\r\n\r\n{ack_sdp}"
+    )
+
+    async def scenario():
+        sip.pending_incoming.update({
+            "active": True,
+            "early": False,
+            "cid": "cid-offerless-180",
+            "via_block": "Via: SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bKinv1\r\n",
+            "from_hdr": "<sip:55001@vimar.test>;tag=caller1",
+            "to_hdr": "<sip:u@vimar.test>",
+            "cseq": "1 INVITE",
+            "my_tag": "mytag1",
+            "caller_uri": "sip:55001@vimar.test",
+            "caller_tag": "caller1",
+            "contact": "sip:55001@192.0.2.10:5061",
+            "route_set": [],
+            "body": "",
+            "sdp": None,
+            "resp": "SIP/2.0 180 Ringing\r\n",
+            "cancelled": False,
+            "cancelled_elsewhere": False,
+        })
+        ans_task = asyncio.create_task(sip.do_answer_incoming())
+        await send_entered.wait()
+        # Transient window: ringing=False, in_call=False, answering=True!
+        assert sip.ringing() is False
+        assert sip.in_call is False
+        assert sip.answering("cid-offerless-180") is True
+
+        # Early delayed-offer ACK arrives before send(200 OK) completes.
+        await sip._process_request(ack_msg, lambda coro, _name: asyncio.create_task(coro))
+        release_send.set()
+        ok, _ = await ans_task
+        assert ok is True
+        assert sip.answering() is False
+        assert sip.in_call is True
+        assert len(setup_calls) == 1
+        assert setup_calls[0]["audio"]["port"] == 4000
+        assert setup_calls[0]["video"]["port"] == 4002
 
     asyncio.run(scenario())

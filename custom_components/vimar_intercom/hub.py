@@ -445,11 +445,18 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     @property
     def _call_in_view(self) -> bool:
-        """A call of ours is up or starting (an auto-call too), or a ring is on.
+        """A call of ours is up or starting (an auto-call too), or a ring is on
+        (including while 200 OK is in flight in do_answer_incoming()).
 
         Shared by stream_opened and call_pending so the two cannot drift.
         """
-        return bool(self._busy_now or sip.ringing() or self._auto_called or self._panel_retry)
+        return bool(
+            self._busy_now
+            or sip.ringing()
+            or sip.answering()
+            or self._auto_called
+            or self._panel_retry
+        )
 
     @property
     def call_coming(self) -> bool:
@@ -468,7 +475,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
     @property
     def call_active(self) -> bool:
         """A call, an outgoing call or a ring is on: the SIP connection must not be dropped."""
-        return self._busy_now or self.is_ringing
+        return self._busy_now or self.is_ringing or sip.answering()
 
     @property
     def is_ringing(self) -> bool:
@@ -1246,10 +1253,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if not may_retry:
             return False, msg, code  # a second copy could open the door twice
 
-        # Retry once after re-registration — handles stale connection
+        # Retry once after re-registration — handles stale connection.
+        # On cloud TLS, join an in-flight coalesced reconnect (e.g. scheduled
+        # by _fail_tls_writer) instead of competing with a parallel REGISTER.
         _LOGGER.warning("Door command failed (%s %s), retrying after re-register...", msg, code)
         try:
-            reg_ok = await sip.do_register()
+            reg_ok = await self._register_or_join_reconnect()
             if reg_ok:
                 ok2, msg2, code2, _ = await self._door_message(uri, body)
                 self.stats["last_door_result"] = msg2
@@ -2024,8 +2033,14 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         except Exception as e:
             _LOGGER.error("Keepalive error: %s", e)
             self.stats["register_failures"] += 1
-            if not self.call_active and not sip.registered and not sip.reconnecting():
-                # Registration raised after losing connection (e.g. cloud TLS
-                # write timeout): trigger coalesced recovery immediately instead
-                # of waiting a full keepalive interval.
+            if (
+                not R.USE_LOCAL_UDP
+                and not self.call_active
+                and not sip.registered
+                and not sip.reconnecting()
+            ):
+                # Cloud TLS registration raised after losing connection (e.g.
+                # TLS write timeout): trigger coalesced recovery immediately
+                # instead of waiting a full keepalive interval. Local UDP keeps
+                # its existing keepalive-loop behavior unchanged.
                 sip._reconnect_started()

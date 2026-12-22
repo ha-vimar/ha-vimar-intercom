@@ -1390,6 +1390,34 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
     if _tx_task:
         _tx_task.cancel()
     _tx_task = asyncio.create_task(_tx_loop())
+    _notify_tx_ready()
+
+
+_tx_ready_callbacks: list = []
+
+
+def audio_tx_ready() -> bool:
+    """True when an outbound audio RTP destination is negotiated and TX is enabled."""
+    ap = audio_proto
+    return bool(ap is not None and ap.remote_addr and ap.tx_enabled)
+
+
+def register_tx_ready_callback(cb):
+    """Register a callback fired whenever outbound audio TX becomes ready
+    (setup_media with TX enabled or enable_tx after answering early media)."""
+    if cb not in _tx_ready_callbacks:
+        _tx_ready_callbacks.append(cb)
+    return lambda: _tx_ready_callbacks.remove(cb) if cb in _tx_ready_callbacks else None
+
+
+def _notify_tx_ready() -> None:
+    if not audio_tx_ready():
+        return
+    for cb in list(_tx_ready_callbacks):
+        try:
+            cb()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Audio TX ready callback error")
 
 
 def claim_voice() -> None:
@@ -1430,6 +1458,7 @@ def enable_tx():
         # 320x240 SPS never overwrites '<panel>:ring' and turns the next ring's
         # opening 720x576 IDR snapshot into a corrupt gray blob.
         video_proto.panel = panel[:-5]
+    _notify_tx_ready()
 
 
 async def stop_media():

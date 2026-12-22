@@ -412,16 +412,21 @@ def test_without_a_registration_the_loop_retries_every_120_s(hub, chiamate, monk
     assert ticks == [120, 240]
 
 
-def test_keepalive_exception_after_connection_loss_schedules_immediate_recovery(hub, monkeypatch):
-    """If do_register raises after clearing registration (e.g. TLS write
-    timeout), _keepalive_tick records the failure and kicks off coalesced
-    recovery immediately instead of waiting a full 120 s keepalive tick."""
+@pytest.mark.parametrize("use_udp", [False, True])
+def test_keepalive_exception_after_connection_loss_schedules_immediate_recovery_cloud_only(
+    hub, monkeypatch, use_udp,
+):
+    """On cloud TLS (USE_LOCAL_UDP=False), if do_register raises after clearing
+    registration (e.g. TLS write timeout), _keepalive_tick records the failure
+    and kicks off coalesced recovery immediately instead of waiting a full 120 s
+    keepalive tick. Local UDP keeps its existing keepalive-loop behavior."""
     started = []
 
     async def _timeout():
         monkeypatch.setattr(sip, "registered", False, raising=False)
         raise TimeoutError("tls write stalled")
 
+    monkeypatch.setattr(hub_mod.R, "USE_LOCAL_UDP", use_udp, raising=False)
     monkeypatch.setattr(sip, "registered", True, raising=False)
     monkeypatch.setattr(sip, "do_register", _timeout)
     monkeypatch.setattr(sip, "reconnecting", lambda: False)
@@ -431,4 +436,4 @@ def test_keepalive_exception_after_connection_loss_schedules_immediate_recovery(
     asyncio.run(hub._keepalive_tick())
 
     assert hub.stats["register_failures"] == before + 1
-    assert started == [True]
+    assert started == ([] if use_udp else [True])

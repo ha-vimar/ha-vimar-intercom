@@ -101,6 +101,9 @@ class DirectVideo:
         self._anchor: tuple[int, int] | None = None
         self._last_ts: int | None = None
         self._last_seq: int | None = None
+        # Bit n records a protected packet n positions behind the high water
+        # mark, independent of sendto success and NACK cache insertion order.
+        self._protected_window = 0
         # Per-source minimum outgoing sequence floor (set after synthetic prefix
         # or source switch) so late opening packets from before the source start
         # can never reuse an already-encrypted SRTP packet index.
@@ -306,7 +309,8 @@ class DirectVideo:
         anchor_panel, anchor_ours = self._anchor
         delta = (panel_ts - anchor_panel) & _MASK32
         clock_reanchored = False
-        if not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None:
+        if (not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None
+                and self._clock_base_at is not None and self._clock_base_ts is not None):
             now = time.monotonic()
             dt_wall = max(0.0, now - self._last_pkt_mono)
             expected = round(dt_wall * _VIDEO_CLOCK)
@@ -438,22 +442,18 @@ class DirectVideo:
                 if (self._last_seq is not None
                         and _signed16(self._last_seq - self._source_min_seq) > SENT_KEEP * 2):
                     self._source_min_seq = None
-            if our_seq in self._sent:
-                self.stats["late_dropped"] += 1
-                return
-            if self._last_seq is not None and _signed16(our_seq - self._last_seq) < -SENT_KEEP:
-                self.stats["late_dropped"] += 1
-                return
+        advance = 1 if self._last_seq is None else _signed16(our_seq - self._last_seq)
+        if advance <= -SENT_KEEP or (advance <= 0 and self._protected_window & (1 << -advance)):
+            self.stats["late_dropped"] += 1
+            return
         rtp = (bytes([0x80, (packet[1] & 0x80) | self._pt])
                + struct.pack("!HII", our_seq, our_ts, self._ssrc) + payload)
         srtp = self._srtp.protect(rtp)
-        # Track the HIGHEST emitted seq/ts monotonically: a late reordered
-        # packet arriving right before an SSRC switch must never pull _last_seq
-        # backwards, or _follow_new_stream would reuse already-encrypted SRTP
-        # sequence numbers (AES-CTR IV reuse + libsrtp replay drops on the new
-        # SPS/PPS/IDR) and _sender_report would jump backwards.
-        if self._last_seq is None or _signed16(our_seq - self._last_seq) > 0:
+        if advance > 0:
             self._last_seq = our_seq
+            self._protected_window = ((self._protected_window << advance) | 1) & ((1 << SENT_KEEP) - 1)
+        else:
+            self._protected_window |= 1 << -advance
         try:
             self._tr.sendto(srtp, self._phone)
         except OSError as err:

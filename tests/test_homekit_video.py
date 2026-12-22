@@ -873,3 +873,28 @@ def test_switch_source_rejects_late_opening_sps_pps_and_preserves_srtp_uniquenes
         phone.close()
         ours.close()
 
+
+
+def test_sequence_history_survives_send_failure_and_reordered_cache_eviction(rig, monkeypatch):
+    dv, _, run, *_ = rig
+    monkeypatch.setattr(video, "SENT_KEEP", 4)
+    run(dv.begin, [panel(10, 100, P1)], [])
+    for n in (13, 11, 12, 14, 15, 16):
+        dv.on_live(panel(n, 100, P1))
+    # 13 was evicted in insertion order, but is still inside the sequence window.
+    assert (13 + dv._seq_off) & 0xFFFF not in dv._sent
+    dv.on_live(panel(13, 100, P2))
+    assert dv.stats["packets"] == 7
+
+    def fail(*_args):
+        raise OSError("send failed")
+
+    run(dv.switch_source, [], [])
+    with monkeypatch.context() as mp:
+        mp.setattr(dv._tr, "sendto", fail)
+        dv.on_live(panel(20, 200, P1, ssrc=2))
+    # The first packet consumed a sequence number even though sendto failed.
+    dv.on_live(panel(20, 200, P2, ssrc=2))
+    dv.on_live(panel(21, 6200, P1, ssrc=2))
+    assert dv.stats["packets"] == 8
+    assert dv.stats["late_dropped"] == 2

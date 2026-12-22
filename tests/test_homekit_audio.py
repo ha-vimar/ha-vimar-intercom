@@ -1412,3 +1412,34 @@ class TestAudioBridgeHardening:
             assert proc.killed
 
         asyncio.run(scenario())
+
+    def test_mute_stops_pcm_forwarding_and_first_voice(self):
+        """AudioBridge.mute() synchronously prevents decoded PCM frames from
+        forwarding to the panel or firing on_first_voice while closing."""
+        frames: list[bytes] = []
+        voices: list[bool] = []
+        loud = struct.pack("<160h", *([4000, -4000] * 80))
+
+        class FakeStdout:
+            def __init__(self):
+                self._left = 2
+
+            async def read(self, _n):
+                if self._left:
+                    self._left -= 1
+                    return loud * 6
+                return b""
+
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._stopping = False
+        bridge._talk_proc = types.SimpleNamespace(stdout=FakeStdout())
+        bridge._on_pcm = frames.append
+        bridge._on_first_voice = lambda: voices.append(True)
+        bridge.on_first_audio = lambda: None
+        bridge._voice_fired, bridge._loud_ms = False, 0
+        bridge.stats = {"pcm_frames": 0}
+        bridge.mute()
+        asyncio.run(bridge._pump_pcm())
+        assert frames == []
+        assert voices == []
+        assert bridge.on_first_audio is None

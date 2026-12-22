@@ -564,9 +564,16 @@ class AudioBridge:
         self._talk_last_at = now
         return bytes(packet)
 
+    def mute(self) -> None:
+        """Synchronously silence callbacks and Talk PCM forwarding as soon as a
+        session begins closing, before awaiting subprocess termination."""
+        self._stopping = True
+        self._on_first_voice = None
+        self.on_first_audio = None
+
     def _from_encoder(self, data: bytes, addr) -> None:
         """Street → phone: from the encoding ffmpeg to the phone, encrypted."""
-        if len(data) < 12 or is_rtcp(data) or not self._phone_tr:
+        if getattr(self, "_stopping", False) or len(data) < 12 or is_rtcp(data) or not self._phone_tr:
             return
         # Only our ffmpeg: the first sender that writes to this socket.
         if self._enc_sender is None:
@@ -636,7 +643,7 @@ class AudioBridge:
 
     def _from_phone(self, data: bytes, addr) -> None:
         """Phone → street: the answering person's voice."""
-        if addr[0] != self._phone_addr[0] or len(data) < 12 or is_rtcp(data):
+        if getattr(self, "_stopping", False) or addr[0] != self._phone_addr[0] or len(data) < 12 or is_rtcp(data):
             return
         replayed = self._rx.replayed
         plain = self._rx.unprotect(data)
@@ -698,16 +705,20 @@ class AudioBridge:
         try:
             while True:
                 chunk = await proc.stdout.read(4096)
-                if not chunk:
+                if not chunk or getattr(self, "_stopping", False):
                     return
                 buf += chunk
                 while len(buf) >= PCM_FRAME:
+                    if getattr(self, "_stopping", False):
+                        return
                     frame, buf = buf[:PCM_FRAME], buf[PCM_FRAME:]
                     if getattr(self, "_talk_prewarmed", False):
                         # Ignore silence decoded from prewarm keepalives before
                         # the user presses Talk so media.tx_buf stays empty.
                         continue
                     self._note_voice(frame)
+                    if getattr(self, "_stopping", False):
+                        return
                     self._on_pcm(frame)
                     self.stats["pcm_frames"] += 1
         except asyncio.CancelledError:

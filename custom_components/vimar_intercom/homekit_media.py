@@ -486,13 +486,22 @@ class AudioTap:
             except RuntimeError:  # no loop (tests): only the forwarding
                 pass
 
-    def close(self) -> None:
+    def detach(self) -> None:
+        """Synchronously detach from audio_proto and cancel silence fill.
+
+        Called when a HomeKit view starts closing (before awaiting ffmpeg
+        termination) so a slow shutdown never forwards the next call's audio
+        into a dying session. Keeps the UDP socket and SDP file intact until
+        close() runs after ffmpeg exits."""
         if self._filler:
             self._filler.cancel()
             self._filler = None
         if self._attached and media.audio_proto and self._send in media.audio_proto.rtp_sinks:
             media.audio_proto.rtp_sinks.remove(self._send)
         self._attached = False
+
+    def close(self) -> None:
+        self.detach()
         self._sock.close()
         # What the relay cost this view: silence put in for lost audio, late packets dropped.
         _LOGGER.debug("HomeKit audio: %d silence packets filled, %d late packets dropped",

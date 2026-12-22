@@ -2863,3 +2863,287 @@ def test_standby_ring_lifecycle_cleanup_and_fixed_canvas_boundaries(
         await a._stop_transcoder()
 
     asyncio.run(scenario())
+
+
+def test_pyhap_reconfigure_tlv_updates_bitrate_and_preserves_tmmbr(transcoding, acc):
+    """Real HAP-python Camera._start_stream(..., reconfigure=True) runs
+    opts.update(session_info) after decoding the TLV. Because we store the
+    negotiated ceiling under a private key instead of 'v_max_bitrate', explicit
+    bitrate drops/increases through pyhap succeed and resolution-only
+    reconfigurations preserve an active TMMBR cap."""
+    import struct
+    from uuid import uuid4
+
+    from pyhap import tlv
+    from pyhap.camera import (
+        RTP_PARAM_TYPES,
+        SELECTED_STREAM_CONFIGURATION_TYPES,
+        SETUP_TYPES,
+        STREAMING_STATUS,
+        VIDEO_ATTRIBUTES_TYPES,
+        VIDEO_TYPES,
+    )
+
+    a, _procs, gate = acc
+    sid = uuid4()
+    info = session()
+    info["id"] = sid
+    a.sessions = {sid: info}
+    a._streaming_status = [STREAMING_STATUS["AVAILABLE"]]
+
+    def _reconfig_objs(*, width: int, height: int, fps: int, max_bitrate: int | None):
+        v_parts = [
+            VIDEO_TYPES["ATTRIBUTES"],
+            tlv.encode(
+                VIDEO_ATTRIBUTES_TYPES["IMAGE_WIDTH"], struct.pack("<H", width),
+                VIDEO_ATTRIBUTES_TYPES["IMAGE_HEIGHT"], struct.pack("<H", height),
+                VIDEO_ATTRIBUTES_TYPES["FRAME_RATE"], struct.pack("<B", fps),
+            ),
+        ]
+        if max_bitrate is not None:
+            v_parts.extend([
+                VIDEO_TYPES["RTP_PARAM"],
+                tlv.encode(RTP_PARAM_TYPES["MAX_BIT_RATE"], struct.pack("<H", max_bitrate)),
+            ])
+        return {
+            SELECTED_STREAM_CONFIGURATION_TYPES["SESSION"]: tlv.encode(
+                SETUP_TYPES["SESSION_ID"], sid.bytes,
+            ),
+            SELECTED_STREAM_CONFIGURATION_TYPES["VIDEO"]: tlv.encode(*v_parts),
+        }
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {
+            "width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299,
+        })
+        assert "v_max_bitrate" not in info
+        assert a._transcoder.max_bitrate == 299
+
+        # 1. Explicit cellular downgrade through real pyhap._start_stream TLV:
+        #    used to be clobbered back to 299 by opts.update(session_info).
+        await a._start_stream(
+            _reconfig_objs(width=480, height=360, fps=15, max_bitrate=132),
+            reconfigure=True,
+        )
+        assert a._transcoder.max_bitrate == 132
+
+        # 2. Reverse transition back up to 299 kbps also passes through pyhap.
+        await a._start_stream(
+            _reconfig_objs(width=640, height=480, fps=15, max_bitrate=299),
+            reconfigure=True,
+        )
+        assert a._transcoder.max_bitrate == 299
+
+        # 3. TMMBR drops effective rate to 96 kbps; a subsequent resolution-only
+        #    reconfigure TLV (and one echoing the 299 ceiling) must preserve 96.
+        a._last_reconfigure_at = 0.0
+        FakeVideo.instances[0].on_tmmbr(96)
+        await _drain_tasks(a)
+        assert a._transcoder.max_bitrate == 96
+
+        await a._start_stream(
+            _reconfig_objs(width=480, height=360, fps=15, max_bitrate=None),
+            reconfigure=True,
+        )
+        assert a._transcoder.max_bitrate == 96
+
+        await a._start_stream(
+            _reconfig_objs(width=480, height=360, fps=15, max_bitrate=299),
+            reconfigure=True,
+        )
+        assert a._transcoder.max_bitrate == 96
+
+        await a.stop_stream(info)
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_closing_session_isolates_sinks_and_blocks_cross_call_voice(acc, monkeypatch):
+    """While a closing view awaits slow ffmpeg shutdown, its video/audio sinks
+    and Talk callbacks are already detached synchronously and call-generation
+    guards block late voice or hangup actions from affecting a new visitor."""
+    a, procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    ringing = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+
+    release_ffmpeg = asyncio.Event()
+
+    class SlowProc(FakeProc):
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        async def wait(self):
+            await release_ffmpeg.wait()
+            self.returncode = -15
+            return self.returncode
+
+    async def spawn_slow(*_a, **_k):
+        p = SlowProc()
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(hk.asyncio, "create_subprocess_exec", spawn_slow)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a._hub.in_call = False
+        a._hub.video_active = True
+        assert await a.start_stream(info, {})
+        old_video = FakeVideo.instances[0]
+        old_tap = FakeTap.instances[0]
+        old_bridge = FakeBridge.instances[0]
+        captured_first_voice = old_bridge.on_first_voice
+        assert old_video.on_live in a.sinks
+        assert old_tap.attached is True
+
+        # Begin closing: ffmpeg is suspended on release_ffmpeg.
+        closing = asyncio.create_task(a.stop_stream(info))
+        await asyncio.sleep(0)
+
+        # Even before stop_ffmpeg completes, shared sinks and callbacks are off.
+        assert old_video.on_live not in a.sinks
+        assert old_tap.attached is False
+        assert old_bridge.muted is True
+        assert old_video.on_tmmbr is None
+
+        # A brand-new visitor rings while the old view is still shutting down.
+        a._answered = True
+        a._call_gen += 1
+        a._hub.in_call = False
+        ringing[0] = True
+        captured_first_voice()
+        await asyncio.sleep(0)
+        assert "answer" not in a._hub.log
+
+        # Finish closing the old session: it must not hang up the new generation.
+        release_ffmpeg.set()
+        await closing
+        await _drain_tasks(a)
+        assert "hangup" not in a._hub.log
+
+    asyncio.run(scenario())
+
+
+def test_standby_cancelled_at_transcoder_lock_cleans_up_and_viewer_adopts(transcoding, acc, monkeypatch):
+    """Cancelling _prewarm_standby after start() while waiting on
+    _transcoder_lock must detach and stop the standby encoder; and a cellular
+    viewer arriving while standby is mid-start adopts it cleanly."""
+    a, _procs, gate = acc
+    ringing = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    a._hub.in_call = False
+    a._hub.video_active = True
+
+    async def scenario():
+        # 1. Cancel while waiting for _transcoder_lock after start() attached sink.
+        await a._transcoder_lock.acquire()
+        try:
+            task = asyncio.create_task(a._prewarm_standby(a._call_gen))
+            for _ in range(50):
+                if FakeTranscoder.instances and FakeTranscoder.instances[-1].feed in a.sinks:
+                    break
+                await asyncio.sleep(0.01)
+            standby = FakeTranscoder.instances[-1]
+            assert standby.feed in a.sinks
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            a._transcoder_lock.release()
+        assert standby.stopped is True
+        assert standby.feed not in a.sinks
+        assert getattr(a, "_standby_transcoder", None) is None
+
+        # 2. Cellular viewer arriving while standby is mid-start adopts it.
+        FakeTranscoder.instances.clear()
+        lan_tc = await a._ensure_transcoder()
+        assert lan_tc is not None and lan_tc.max_bitrate == 300
+        FakeTranscoder.gate = asyncio.Event()
+        a._standby_task_gen = a._call_gen
+        a._standby_task = a._spawn(a._prewarm_standby(a._call_gen))
+        await asyncio.sleep(0.01)
+        assert len(FakeTranscoder.instances) == 2
+        in_flight_standby = FakeTranscoder.instances[-1]
+        assert in_flight_standby.max_bitrate == 132
+
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        viewer_task = asyncio.create_task(a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        }))
+        await asyncio.sleep(0.02)
+        FakeTranscoder.gate.set()
+        FakeTranscoder.gate = None
+        assert await viewer_task
+        await _drain_tasks(a)
+        assert a._transcoder is in_flight_standby
+        assert len(FakeTranscoder.instances) == 2, "no duplicate cellular ffmpeg spawned"
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_active_ring_snapshot_timeout_returns_idle_never_previous_visitor(acc, monkeypatch):
+    """During a new ring, snapshot timeout must return IDLE_IMAGE rather than
+    leaking the previous visitor's _last_frame or an older disk photo; once
+    idle again, the Home tile still keeps the previous visitor's image."""
+    a, _procs, _gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    ringing = [False]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 0.05)
+    monkeypatch.setattr(hk.hkm, "last_frame", lambda: None)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: False)
+    a._hub.in_call = False
+    a._last_frame = b"previous visitor"
+    a._last_frame_gen = a._call_gen
+
+    async def scenario():
+        # New visitor rings: _call_gen advances, no frame arrives in time.
+        ringing[0] = True
+        a.ring()
+        snap = await a.async_get_snapshot({})
+        assert snap == hk.hkm.IDLE_IMAGE
+
+        # Once idle again, the Home tile still displays the prior visitor.
+        ringing[0] = False
+        assert await a.async_get_snapshot({}) == b"previous visitor"
+
+        # Idle disk read interrupted by a new ring must not return the old photo.
+        a._last_frame = None
+        a._photo_read = False
+        read_started = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        class SlowHass:
+            async def async_add_executor_job(self, _fn, *_args):
+                read_started.set()
+                await allow_finish.wait()
+                return b"disk photo from yesterday"
+
+        a._hass = SlowHass()
+        idle_snap = asyncio.create_task(a.async_get_snapshot({}))
+        await read_started.wait()
+        ringing[0] = True
+        a.ring()
+        allow_finish.set()
+        assert await idle_snap == hk.hkm.IDLE_IMAGE
+        assert a._last_frame is None
+
+    asyncio.run(scenario())

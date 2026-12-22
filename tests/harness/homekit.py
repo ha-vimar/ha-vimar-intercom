@@ -38,9 +38,15 @@ class FakeBridge:
 
     def __init__(self, *_a, on_first_voice=None):
         self.stopped = 0
+        self.muted = False
         self.on_first_voice = on_first_voice
         self.on_first_audio = None
         FakeBridge.instances.append(self)
+
+    def mute(self):
+        self.muted = True
+        self.on_first_voice = None
+        self.on_first_audio = None
 
     async def start(self):
         pass
@@ -122,7 +128,11 @@ class FakeTap:
     def attach(self):
         self.attached = True
 
+    def detach(self):
+        self.attached = False
+
     def close(self):
+        self.detach()
         self.closed = True
 
 

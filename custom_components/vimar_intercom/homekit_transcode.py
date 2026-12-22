@@ -348,6 +348,7 @@ class Transcoder:
         max_height: int = DEFAULT_MAX_HEIGHT,
         max_fps: int = DEFAULT_MAX_FPS,
         fixed_canvas: bool = False,
+        snapshots: bool = True,
     ) -> None:
         self._sps, self._pps = sps, pps
         self.max_bitrate = max(MIN_BITRATE, int(max_bitrate))
@@ -355,6 +356,7 @@ class Transcoder:
         self.max_height = max(120, int(max_height) & ~1)
         self.max_fps = max(MIN_FPS, min(MAX_FPS, int(max_fps)))
         self.fixed_canvas = bool(fixed_canvas)
+        self.snapshots = bool(snapshots)
         self._last_in_sps: bytes | None = sps
         self._in_port = 0
         self._sdp = ""
@@ -509,6 +511,23 @@ class Transcoder:
             f"if(gte(t,ld(0)-0.5/{f}),st(0,max(t,ld(0))+1/{f})*0+1,0))',"
             f"{scale_vf}"
         )
+        # Second output (when snapshots=True): pictures for the Home app from
+        # the same decoder. Timestamp-based `select` + `-fps_mode passthrough`
+        # emits the very first decoded frame immediately (~225-279 ms faster
+        # than `fps=2`, which waited for subsequent timestamps before choosing
+        # its first frame), resets cleanly on timestamp wrap, and emits at most
+        # SNAPSHOT_FPS thereafter. Standby prewarm encoders pass snapshots=False
+        # so dual-tier rings do not encode duplicate JPEGs on the Pi 5.
+        snapshot_interval = 1.0 / SNAPSHOT_FPS
+        snapshot_vf = (
+            f"select='isnan(prev_selected_t)+lt(t,prev_selected_t)"
+            f"+gte(t-prev_selected_t,{snapshot_interval:g})'"
+        )
+        snapshot_out = [
+            "-an", "-vf", snapshot_vf, "-fps_mode", "passthrough",
+            "-c:v", "mjpeg", "-strict", "unofficial", "-threads", "1", "-q:v", "5",
+            "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
+        ] if self.snapshots else []
         self._proc = await asyncio.create_subprocess_exec(
             ffmpeg_binary(), "-hide_banner", "-nostats", "-loglevel", "warning",
             "-protocol_whitelist", "file,udp,rtp",
@@ -547,23 +566,16 @@ class Transcoder:
             "-x264-params", "repeat-headers=1:slices=1",
             "-payload_type", "96", "-f", "rtp",
             f"rtp://127.0.0.1:{out_port}?pkt_size=1200",
-            # Second output: pictures for the Home app, from the same decoder.
-            # -strict unofficial permits limited-range yuv420p into mjpeg
-            # without ffmpeg 8.1 warnings; -threads 1 avoids frame-thread init
-            # warnings on fast teardown and prevents buffering JPEGs behind
-            # later frames; -flush_packets 1 delivers each JPEG immediately.
-            "-an", "-vf", f"fps={SNAPSHOT_FPS}", "-c:v", "mjpeg",
-            "-strict", "unofficial", "-threads", "1", "-q:v", "5",
-            "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
+            *snapshot_out,
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE if self.snapshots else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE)
         # The decoder reports every lost packet it conceals. That is its job,
         # not a failure, and with the relay losing two in a hundred it would
         # flood the Home Assistant log.
         self._tasks.append(asyncio.create_task(
             log_stderr(self._proc, "ffmpeg transcode", concealment_is_normal=True)))
-        if self._proc.stdout is not None:
+        if self.snapshots and self._proc.stdout is not None:
             self._tasks.append(asyncio.create_task(self._read_pictures(self._proc.stdout)))
         if self.on_exit is not None:
             self._tasks.append(asyncio.create_task(self._watch_exit(self._proc)))

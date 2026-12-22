@@ -1443,3 +1443,66 @@ class TestAudioBridgeHardening:
         assert frames == []
         assert voices == []
         assert bridge.on_first_audio is None
+
+    def test_pre_answer_buffer_preserves_opening_word_on_lan_and_restores_cap(self, monkeypatch):
+        """While ringing (pre_answer_check=True), opening Talk frames are
+        buffered locally (up to 240 ms) so the 120 ms voice gate never loses
+        40+ ms to the 80 ms LAN TX cap; once answered, all buffered speech
+        flushes intact and normal 80 ms capping resumes once tx_buf drains."""
+        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_buf=bytearray())
+        monkeypatch.setattr(audio.media, "audio_proto", ap)
+        ringing = [True]
+        voices: list[bool] = []
+        loud = struct.pack("<160h", *([4000, -4000] * 80))
+
+        class ChunkedStdout:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            async def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._stopping = False
+        bridge._on_pcm = audio.media.send_audio
+        bridge._on_first_voice = lambda: voices.append(True)
+        bridge.on_first_audio = None
+        bridge._voice_fired, bridge._loud_ms, bridge._quiet_ms = False, 0, 0
+        bridge._last_voice_at = None
+        bridge.pre_answer_check = lambda: ringing[0]
+        bridge._pre_answer_buf = audio.deque(maxlen=audio.PRE_ANSWER_MAX_FRAMES)
+        bridge._pre_answer_drain_until = 0.0
+        bridge.stats = {"pcm_frames": 0}
+
+        # 8 loud 20 ms frames (160 ms) arrive while ringing: voice gate triggers
+        # at 120 ms and all 160 ms stay buffered locally (tx_buf untouched).
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 8]))
+        asyncio.run(bridge._pump_pcm())
+        assert voices == [True]
+        assert len(ap.tx_buf) == 0
+        assert len(bridge._pre_answer_buf) == 8
+
+        # Ring answered: flush preserves all 8 frames (1280 B > 640 B LAN cap).
+        ringing[0] = False
+        assert bridge.flush_pre_answer() == 8
+        assert len(ap.tx_buf) == 8 * 160
+        assert bridge.stats["pcm_frames"] == 8
+
+        # Next live frame while still draining does NOT truncate back to 640 B.
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 9 * 160
+
+        # Once the pacer drains tx_buf, normal 80 ms (640 B) LAN cap resumes.
+        ap.tx_buf.clear()
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 6]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == audio.media._TX_MAX
+
+        # Failed answer / gen change clears any buffered frames cleanly.
+        ringing[0] = True
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(bridge._pre_answer_buf) == 3
+        bridge.clear_pre_answer()
+        assert len(bridge._pre_answer_buf) == 0

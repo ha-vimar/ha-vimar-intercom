@@ -147,7 +147,14 @@ class FakeTranscoder:
     gate: asyncio.Event | None = None
 
     def __init__(
-        self, *_a, max_bitrate=300, max_width=640, max_height=480, max_fps=15, fixed_canvas=False,
+        self,
+        *_a,
+        max_bitrate=300,
+        max_width=640,
+        max_height=480,
+        max_fps=15,
+        fixed_canvas=False,
+        snapshots=True,
     ):
         self.video_proto = None
         self.stopped = False
@@ -156,6 +163,8 @@ class FakeTranscoder:
         self.max_height = max_height
         self.max_fps = max_fps
         self.fixed_canvas = fixed_canvas
+        self.snapshots = snapshots
+        self.last_jpeg = None
         self.on_exit = None
         self.on_keyframe = None
         self.sinks: list = []

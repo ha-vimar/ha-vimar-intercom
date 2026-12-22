@@ -1018,3 +1018,40 @@ def test_transcoder_on_keyframe_fires_after_existing_sinks_once():
     assert promoted_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
     assert existing_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
 
+
+def test_snapshot_branch_uses_immediate_select_and_standby_omits_mjpeg(monkeypatch):
+    """Primary transcoders emit the first JPEG immediately via timestamp-based
+    select + -fps_mode passthrough (instead of fps=2), while video-only standby
+    encoders (snapshots=False) omit the mjpeg branch and stdout pipe entirely."""
+    import asyncio
+
+    calls: list[tuple[tuple, dict]] = []
+
+    async def spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _p: True)
+
+    async def run():
+        t_primary = tc.Transcoder(None, None, snapshots=True)
+        assert await t_primary.start(lambda: ([], []))
+        await t_primary.stop()
+
+        t_standby = tc.Transcoder(None, None, max_bitrate=132, snapshots=False)
+        assert await t_standby.start(lambda: ([], []))
+        await t_standby.stop()
+
+    asyncio.run(run())
+    p_args, p_kw = calls[0]
+    assert "mjpeg" in p_args and "image2pipe" in p_args and "pipe:1" in p_args
+    assert p_kw["stdout"] is asyncio.subprocess.PIPE
+    mjpeg_vf_idx = [i for i, a in enumerate(p_args) if a == "-vf"][-1]
+    assert p_args[mjpeg_vf_idx + 1] == "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.5)'"
+    assert p_args[mjpeg_vf_idx + 2:mjpeg_vf_idx + 4] == ("-fps_mode", "passthrough")
+
+    s_args, s_kw = calls[1]
+    assert "mjpeg" not in s_args and "image2pipe" not in s_args and "pipe:1" not in s_args
+    assert s_kw["stdout"] is asyncio.subprocess.DEVNULL
+

@@ -3287,3 +3287,74 @@ def test_180_ring_talk_mode_skips_video_wait_and_upgrades_placeholder_after_answ
         await _drain_tasks(a)
 
     asyncio.run(scenario())
+
+
+def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre_answer(
+    transcoding, acc, monkeypatch,
+):
+    """Standby cellular prewarm runs with snapshots=False, preserves the
+    retiring primary encoder's concealed JPEG on promotion until frame_grabber
+    produces a newer frame, and _answer() flushes/clears pre-answer Talk
+    buffers on success/failure."""
+    a, _procs, gate = acc
+    ringing = [True]
+    monkeypatch.setattr(hk.sip, "ringing", lambda: ringing[0])
+    monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 0.05)
+    grabber = [None]
+    monkeypatch.setattr(hk.hkm, "last_frame", lambda: grabber[0])
+    a._hub.in_call = False
+    a._hub.video_active = True
+
+    async def scenario():
+        primary = await a._ensure_transcoder()
+        assert primary is not None and primary.snapshots is True
+        primary.last_jpeg = b"concealed_ring_jpeg"
+        await a._prewarm_standby(a._call_gen)
+        standby = a._standby_transcoder
+        assert standby is not None and standby.snapshots is False
+
+        # Cellular viewer promotes video-only standby: primary's ring JPEG is
+        # preserved for the current generation while frame_grabber catches up.
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        })
+        await _drain_tasks(a)
+        assert a._transcoder is standby
+        assert await a.async_get_snapshot({}) == b"concealed_ring_jpeg"
+        # Once frame_grabber delivers a live frame, snapshot prefers the live one.
+        grabber[0] = b"fresh_live_jpeg"
+        assert await a.async_get_snapshot({}) == b"fresh_live_jpeg"
+
+        # Pre-answer Talk buffer flush on successful answer and clear on failed answer.
+        bridge = FakeBridge.instances[0]
+        events = []
+        bridge.flush_pre_answer = lambda: events.append("flush")
+        bridge.clear_pre_answer = lambda: events.append("clear")
+        assert callable(bridge.pre_answer_check)
+        assert bridge.pre_answer_check() is True
+
+        await a._answer("Talk", expected_gen=a._call_gen)
+        assert events == ["flush"]
+        assert bridge.pre_answer_check() is False
+
+        # Failed answer clears any pre-answer buffer instead of leaking it.
+        a._answered = False
+        a._hub.in_call = False
+        ringing[0] = True
+
+        async def fail_answer():
+            return False, "busy"
+
+        monkeypatch.setattr(a._hub, "async_answer", fail_answer)
+        await a._answer("Talk", expected_gen=a._call_gen)
+        assert events == ["flush", "clear"]
+
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())

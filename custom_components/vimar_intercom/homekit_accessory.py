@@ -413,6 +413,11 @@ class VimarDoorbell(Camera):
                 max_height=CELLULAR_PREWARM_TARGET["max_height"],
                 max_fps=CELLULAR_PREWARM_TARGET["max_fps"],
                 fixed_canvas=True,
+                # The primary 300k transcoder (and frame_grabber) already
+                # produces JPEGs for the ring notification; keep the standby
+                # video-only so dual prewarm does not waste Pi 5 CPU encoding
+                # duplicate JPEGs.
+                snapshots=False,
             )
             standby.generation = gen
             standby.on_exit = self._on_transcoder_exit
@@ -473,17 +478,34 @@ class VimarDoorbell(Camera):
             self._answering = False
         if not ok:
             _LOGGER.warning("HomeKit: answering failed: %s", msg)
+            self._clear_pre_answer_buffers()
             return
         if gen != self._call_gen or not self._hub.in_call:
             # The ring ended or transitioned while async_answer() was in flight:
             # do not mark a later ring as answered or hang up an unrelated call.
+            self._clear_pre_answer_buffers()
             return
         self._answered = True
+        # Flush buffered pre-answer Talk speech immediately now that tx_enabled
+        # is active so opening syllables reach the street even if the caller
+        # paused right after saying "Pronto?".
+        for info in list(self.sessions.values()):
+            if info.get("stopping") or info.get("call_gen") not in (None, gen):
+                continue
+            bridge = info.get("bridge")
+            if bridge is not None and hasattr(bridge, "flush_pre_answer"):
+                bridge.flush_pre_answer()
         _LOGGER.info("HomeKit: ring answered (%s)", why)
         if not self._live_sessions():
             # The view closed while the answer was on its way: its close
             # found nothing to hang up, so it is done here.
             await self._hang_up_if_last(expected_gen=gen)
+
+    def _clear_pre_answer_buffers(self) -> None:
+        for info in list(self.sessions.values()):
+            bridge = info.get("bridge")
+            if bridge is not None and hasattr(bridge, "clear_pre_answer"):
+                bridge.clear_pre_answer()
 
     async def _answer_for(self, session_info, why: str) -> None:
         if session_info.get("stopping"):
@@ -869,6 +891,13 @@ class VimarDoorbell(Camera):
                 ):
                     self._transcoder = standby
                     if old_same_call is not None:
+                        # Preserve any concealed JPEG already produced by the
+                        # retiring primary encoder for this ring generation so
+                        # snapshots during the ring remain populated while the
+                        # video-only standby streams and frame_grabber catches up.
+                        if getattr(old_same_call, "last_jpeg", None) and getattr(self, "_last_frame_gen", None) != gen:
+                            self._last_frame = old_same_call.last_jpeg
+                            self._last_frame_gen = gen
                         self._migrate_transcoder_sinks(old_same_call, standby)
                         hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
                         self._spawn(old_same_call.stop())
@@ -1782,6 +1811,12 @@ class VimarDoorbell(Camera):
             session_info["a_srtp_key"], rate, on_pcm,
             on_first_voice=lambda: self._first_voice(session_info))
         bridge.on_first_audio = lambda: self._first_audio(session_info)
+        bridge.pre_answer_check = lambda: bool(
+            sip.ringing()
+            and not self._hub.in_call
+            and not session_info.get("stopping")
+            and session_info.get("call_gen") in (None, self._call_gen)
+        )
         session_info["bridge"] = bridge
         await bridge.start()
         if session_info.get("stopping"):
@@ -1872,6 +1907,7 @@ class VimarDoorbell(Camera):
         """
         self._answered = False
         self._call_gen += 1
+        self._clear_pre_answer_buffers()
         self._cancel_pending_reconfigure()
         self._cancel_transcoder_retry()
         for info in list(self.sessions.values()):

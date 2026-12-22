@@ -415,7 +415,7 @@ class Transcoder:
         # frame (RTP timestamp, relative to the first one fed) the time its
         # last packet went to ffmpeg; for each output frame, the time it came
         # back. Input frames are filed under the timestamp ffmpeg will give
-        # them, not always their own: see _note_fed.
+        # them, not always their own: see _close_frame.
         # The first output frame is the first one fed (the group starts
         # at its keyframe). The encoder rounds its timestamps to its own
         # 15 fps clock while the panel's are slightly irregular, so a later
@@ -426,9 +426,14 @@ class Transcoder:
         self._in_first_ts: int | None = None
         self._in_at: OrderedDict[int, float] = OrderedDict()
         self._record_delay = True
-        self._fed_rel: int | None = None      # the frame being fed
-        self._fed_label: int | None = None    # the timestamp ffmpeg will give it
-        self._aud_rel: int | None = None      # that frame, once an AUD closed it
+        # The newest frame being fed (see _close_frame): its RTP timestamp, the
+        # one ffmpeg will give it, whether an AUD closed it, whether it has to
+        # be restamped and already was, and its key in _in_at (None: no entry).
+        self._frame_ts: int | None = None
+        self._frame_label: int | None = None
+        self._frame_closed = False
+        self._restamp = self._restamped = False
+        self._fed_label: int | None = None
         # Early frame flush (see _aud_due): the panel SSRC it applies to, the
         # newest frame-ending packet (sequence, timestamp), and whether this
         # stream proved to set the marker on more than one packet per frame.
@@ -828,40 +833,63 @@ class Transcoder:
         # With padding (P=1) the end of the packet is not the end of the NAL.
         return not self._aud_off and not out[0] & 0x20
 
-    def _note_fed(self, out: bytes, aud: bool) -> None:
-        """Remember when this frame went in, under the timestamp it comes out with.
+    def _close_frame(self, out: bytes, ssrc: int) -> bytes:
+        """The packet as ffmpeg should get it: with an AUD if it ends its frame.
 
         ffmpeg stamps a frame with the RTP timestamp of the packet it begins
         in. After an AUD that is the packet that closed the frame before, so
-        every frame comes out one input timestamp early. Matching on the
-        frame's own timestamp read one whole frame too much: about 68 ms with
-        the AUD and without it, while the real delay had dropped from 72 to
-        7 ms. The second frame then shares the first one's timestamp, and the
-        `select` filter drops it: it gets no entry.
+        every frame comes out one input timestamp early. That is harmless as
+        long as it is every frame: at each change from "own timestamp" to
+        "the one before" two frames in a row get the same one, and the
+        `select` filter drops the second. It cannot be avoided for the first
+        frame of all. But the relay loses packets, and with a lost marker the
+        frame gets no AUD: the next one would keep its own timestamp and the
+        one after that, a good frame, was dropped (6 frames in 8 s of a real
+        40517 call replayed with 3% loss). So the frame that follows an unclosed one is
+        given the timestamp it would have had, on the packets it can begin in.
         """
+        was_off = self._aud_off      # before a new SSRC gets its own chance
+        due = self._aud_due(out, ssrc)
         ts = struct.unpack_from("!I", out, 4)[0]
-        if self._in_first_ts is None:
-            self._in_first_ts = ts
-        rel = (ts - self._in_first_ts) & 0xFFFFFFFF
-        if rel != self._fed_rel:
-            if self._fed_rel is not None and _signed32(rel - self._fed_rel) < 0:
-                return    # a late packet of a frame already behind us
-            self._fed_rel = rel
-            if self._aud_rel is None:
-                self._fed_label = rel
-            else:
-                self._fed_label = self._aud_rel if self._aud_rel not in self._in_at else None
-            self._aud_rel = None
-        if aud:
-            self._aud_rel = rel
-        if self._record_delay and self._fed_label is not None:
+        if self._frame_ts is None or _signed32(ts - self._frame_ts) > 0:
+            early = self._frame_label != self._frame_ts and not was_off
+            self._restamp, self._restamped = early and not self._frame_closed, False
+            self._frame_label = self._frame_ts if early or self._frame_closed else ts
+            self._frame_ts, self._frame_closed = ts, False
+            if self._in_first_ts is None:
+                self._in_first_ts = ts
+            label = (self._frame_label - self._in_first_ts) & 0xFFFFFFFF
+            # Taken: the frame before has it too, `select` drops this one.
+            self._fed_label = None if label in self._in_at else label
+        elif ts != self._frame_ts:
+            return out + _AUD if due else out     # a late packet of an earlier frame
+        if self._restamp:
+            # The closing packet must keep its own timestamp: the next frame
+            # begins in it. A frame that is all in one packet cannot have both:
+            # it is left open, and the next one is restamped in its turn.
+            start = media.rtp_payload_bounds(out)
+            fragment = start is not None and out[start[0]] & 0x1F == 28
+            if not due or not (fragment or self._restamped):
+                self._restamped = True
+                return out[:4] + struct.pack("!I", self._frame_label) + out[8:]
+        if due:
+            self._frame_closed = True
+            return out + _AUD
+        return out
+
+    def _note_fed(self, ts: int) -> None:
+        """Remember when the newest frame went in, under the timestamp it comes
+        out with. Matched on its own it read one whole frame too much: about
+        68 ms with the AUD and without it, while the real delay had dropped
+        from 68 to 2 ms."""
+        if self._record_delay and ts == self._frame_ts and self._fed_label is not None:
             self._in_at[self._fed_label] = time.monotonic()   # the frame's last packet so far
             self._in_at.move_to_end(self._fed_label)
             while len(self._in_at) > FRAME_DELAY_KEEP:
                 self._in_at.popitem(last=False)
 
     def _send(self, packet: bytes) -> None:
-        aud = False
+        fed_ts = None
         if len(packet) >= 12:
             raw_seq = struct.unpack_from("!H", packet, 2)[0]
             raw_ssrc = struct.unpack_from("!I", packet, 8)[0]
@@ -965,9 +993,8 @@ class Transcoder:
                             self._last_live_ts = out_ts
                             self._last_live_at = now
             # On the packet as ffmpeg gets it: timestamps already re-anchored.
-            aud = self._aud_due(out, raw_ssrc)
-            if aud:
-                out += _AUD
+            fed_ts = struct.unpack_from("!I", out, 4)[0]
+            out = self._close_frame(out, raw_ssrc)
         else:
             out = packet
         try:
@@ -975,8 +1002,8 @@ class Transcoder:
             self.stats["in"] += 1
         except OSError:
             return
-        if len(out) >= 12:
-            self._note_fed(out, aud)
+        if fed_ts is not None:
+            self._note_fed(fed_ts)
 
     def _from_encoder(self, data: bytes, addr) -> None:
         if len(data) < 12 or is_rtcp(data):
@@ -1063,7 +1090,7 @@ class Transcoder:
     def _fed_at(self, rel: int) -> float | None:
         """When the input frame that comes out with timestamp `rel` was fed,
         the nearest within half a frame (_in_at is keyed by output timestamp,
-        see _note_fed).
+        see _close_frame).
 
         Derives the frame tick spacing from observed input timestamps instead of
         assuming 15 fps (6000 ticks), so 25 fps rings (3600 ticks) do not match

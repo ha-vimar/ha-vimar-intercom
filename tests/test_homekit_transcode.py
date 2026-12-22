@@ -1186,14 +1186,104 @@ def test_the_frame_delay_follows_a_lost_marker_and_ignores_a_late_packet(monkeyp
     monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
     t, _ = _capturing()
 
-    def feed(at, seq, ts, marker=True):
+    def feed(at, seq, ts, payload, marker=False):
         clock["t"] = at
-        t._send(_pkt(b"\x41\x01", seq=seq, ts=ts, marker=marker))
+        t._send(_pkt(payload, seq=seq, ts=ts, marker=marker))
 
-    feed(1.0, 1, 0)
-    feed(2.0, 2, 6000, marker=False)     # comes out as 0, like the first: no entry
-    feed(3.0, 4, 12000)                  # nothing closed the frame before: its own timestamp
-    feed(3.5, 3, 6000, marker=False)     # late, a frame behind
-    feed(4.0, 5, 18000)                  # comes out as 12000... which is taken
-    feed(5.0, 6, 24000)
-    assert dict(t._in_at) == {0: 1.0, 12000: 3.0, 18000: 5.0}
+    feed(1.0, 1, 0, b"\x41\x01", marker=True)
+    feed(2.0, 2, 6000, _START)                # comes out as 0, like the first: no entry
+    feed(3.0, 5, 12000, _START)               # the marker (4) is lost: comes out as 6000
+    feed(3.1, 6, 12000, _END, marker=True)
+    feed(3.5, 3, 6000, _MIDDLE)               # late, a frame behind
+    feed(4.0, 7, 18000, b"\x41\x05", marker=True)
+    assert dict(t._in_at) == {0: 1.0, 6000: 3.1, 12000: 4.0}
+
+
+# A P slice in fragments, as the 40517 sends it.
+_START, _MIDDLE, _END = b"\x5c\x81\x01", b"\x5c\x01\x02", b"\x5c\x41\x03"
+
+
+def _stamps(sent):
+    return [(struct.unpack_from("!H", p, 2)[0], struct.unpack_from("!I", p, 4)[0], p.endswith(AUD))
+            for p in sent]
+
+
+def _labels(sent):
+    """The timestamp ffmpeg gives each frame: that of the packet it begins in,
+    in sequence order. An AUD begins the next frame inside the packet it ends."""
+    labels, begun = [], None
+    for p in sorted(sent, key=lambda p: struct.unpack_from("!H", p, 2)[0]):
+        ts = struct.unpack_from("!I", p, 4)[0]
+        nal = p[12] & 0x1F
+        if nal != 28 or p[13] & 0x80:                    # a slice begins here
+            labels.append(ts if begun is None else begun)
+            begun = None
+        if p.endswith(AUD):
+            begun = ts
+    return labels
+
+
+def test_a_lost_marker_costs_no_frame_after_it():
+    """Two frames with one timestamp: the `select` filter drops the second. A
+    lost marker made the frame after the next one, a good one, such a second."""
+    t, sent = _capturing()
+    seq = 0
+    for n in range(8):
+        for payload, marker in ((_START, False), (_END, True)):
+            if not (n == 3 and marker):                  # the relay loses it
+                t._send(_pkt(payload, seq=seq, ts=6000 * n, marker=marker))
+            seq += 1
+    labels = _labels(sent)
+    assert labels == [0, 0, 6000, 12000, 18000, 24000, 30000, 36000]
+    # Only the start of the frame after the loss is restamped.
+    own = {2 * n + k: 6000 * n for n in range(8) for k in (0, 1)}
+    assert [s for s, ts, _ in _stamps(sent) if ts != own[s]] == [8]
+
+
+def test_the_restamp_survives_reordering():
+    t, sent = _capturing()
+    t._send(_pkt(_START, seq=0, ts=0, marker=False))
+    t._send(_pkt(_END, seq=1, ts=0))
+    t._send(_pkt(_START, seq=2, ts=6000, marker=False))  # its end (3) is lost
+    t._send(_pkt(_END, seq=6, ts=12000))                 # the end overtakes the rest
+    t._send(_pkt(_MIDDLE, seq=5, ts=12000, marker=False))
+    t._send(_pkt(_START, seq=4, ts=12000, marker=False))
+    assert _stamps(sent)[3:] == [(6, 12000, True), (5, 6000, False), (4, 6000, False)]
+    t._send(_pkt(_START, seq=7, ts=18000, marker=False))
+    assert _labels(sent) == [0, 0, 6000, 12000]
+
+
+def test_a_marker_that_was_only_late_still_closes_its_frame():
+    t, sent = _capturing()
+    t._send(_pkt(_START, seq=0, ts=0, marker=False))
+    t._send(_pkt(_END, seq=1, ts=0))
+    t._send(_pkt(_START, seq=2, ts=6000, marker=False))
+    t._send(_pkt(_START, seq=4, ts=12000, marker=False))
+    t._send(_pkt(_END, seq=3, ts=6000))                  # after the next frame began
+    t._send(_pkt(_END, seq=5, ts=12000))
+    t._send(_pkt(_START, seq=6, ts=18000, marker=False))
+    assert _stamps(sent)[4] == (3, 6000, True)
+    assert _labels(sent) == [0, 0, 6000, 12000]
+
+
+def test_a_whole_frame_in_one_packet_after_a_lost_marker_is_left_open():
+    """Its packet cannot carry both the timestamp of this frame and that of the
+    next one, so the flush waits for the next frame in fragments."""
+    t, sent = _capturing()
+    t._send(_pkt(b"\x41\x01", seq=0, ts=0))
+    t._send(_pkt(_START, seq=1, ts=6000, marker=False))  # its end (2) is lost
+    t._send(_pkt(b"\x41\x02", seq=3, ts=12000))
+    t._send(_pkt(b"\x41\x03", seq=4, ts=18000))
+    t._send(_pkt(_START, seq=5, ts=24000, marker=False))
+    t._send(_pkt(_END, seq=6, ts=24000))
+    t._send(_pkt(b"\x41\x04", seq=7, ts=30000))
+    assert _labels(sent) == [0, 0, 6000, 12000, 18000, 24000]
+    assert [aud for _, _, aud in _stamps(sent)] == [True, False, False, False, False, True, True]
+
+
+def test_a_stream_without_the_flush_is_never_restamped():
+    t, sent = _capturing()
+    packets = [_pkt(b"\x41\x01", seq=n, ts=6000 * n, marker=False) for n in range(4)]
+    for p in packets:
+        t._send(p)
+    assert sent == packets

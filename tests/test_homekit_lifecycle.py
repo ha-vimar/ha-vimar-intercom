@@ -3147,3 +3147,143 @@ def test_active_ring_snapshot_timeout_returns_idle_never_previous_visitor(acc, m
         assert a._last_frame is None
 
     asyncio.run(scenario())
+
+
+def test_direct_fallback_promotes_on_first_keyframe_and_exit_retries_transcoder(
+    transcoding, acc, monkeypatch,
+):
+    """A cellular view that fell back to direct panel RTP (initial keyframe
+    timeout) is marked awaiting_tc and promoted onto the transcoder as soon as
+    on_keyframe fires; an unexpected mid-call transcoder exit retries with
+    bounded backoff and promotes the view back onto the replacement."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 0.03)
+    monkeypatch.setattr(hk, "TRANSCODER_RETRY_DELAYS", (0.02, 0.05))
+
+    orig_start = FakeTranscoder.start
+    first_has_kf = [False]
+
+    async def start_maybe_kf(self, backlog, on_ready=None, defer=False):
+        ok = await orig_start(self, backlog, on_ready=on_ready, defer=defer)
+        self.gop.has_keyframe = first_has_kf[0]
+        self.gop.packets = [b"sps_tc", b"idr_tc"] if first_has_kf[0] else []
+        return ok
+
+    FakeTranscoder.start = start_maybe_kf
+    try:
+        async def scenario():
+            gate["open"] = asyncio.Event()
+            gate["open"].set()
+            # 1. Opening transcoder has no keyframe within KEYFRAME_WAIT -> direct fallback.
+            assert await a.start_stream(info, {
+                "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+            })
+            tc1 = a._transcoder
+            video = FakeVideo.instances[0]
+            assert tc1 is not None and tc1.max_bitrate == 132
+            assert info.get("awaiting_tc") is True
+            assert "video_tc" not in info
+            assert video.on_live in a.sinks
+
+            # Transcoder completes its first valid IDR -> promotes automatically!
+            tc1.gop.has_keyframe = True
+            tc1.gop.packets = [b"sps_tc1", b"idr_tc1"]
+            tc1.on_keyframe(tc1)
+            assert info.get("video_tc") is tc1
+            assert not info.get("awaiting_tc")
+            assert video.on_live not in a.sinks
+            assert video.on_live in tc1.sinks
+            assert video.switches[-1] == ([b"sps_tc1", b"idr_tc1"], [])
+
+            # 2. Unexpected mid-call exit falls back to direct, then bounded retry recovers!
+            first_has_kf[0] = True
+            a._on_transcoder_exit(tc1)
+            assert a._transcoder is None
+            assert info.get("awaiting_tc") is True
+            assert video.on_live in a.sinks
+
+            for _ in range(50):
+                if a._transcoder is not None and info.get("video_tc") is a._transcoder:
+                    break
+                await asyncio.sleep(0.01)
+            tc2 = a._transcoder
+            assert tc2 is not None and tc2 is not tc1
+            assert tc2.max_bitrate == 132
+            assert info.get("video_tc") is tc2
+            assert not info.get("awaiting_tc")
+            assert video.on_live in tc2.sinks
+            assert video.on_live not in a.sinks
+
+            await a.stop_stream(info)
+            await a._stop_transcoder()
+            await _drain_tasks(a)
+
+        asyncio.run(scenario())
+    finally:
+        FakeTranscoder.start = orig_start
+
+
+def test_180_ring_talk_mode_skips_video_wait_and_upgrades_placeholder_after_answer(
+    transcoding, acc, monkeypatch,
+):
+    """A Talk-mode 180 Ringing without early media skips the 2.0 s VIDEO_WAIT
+    so AudioBridge opens immediately, keeps v_sock on DirectVideo with a
+    replaceable black placeholder, and upgrades via DirectVideo.switch_source()
+    once Talk answers and panel video starts flowing."""
+    import time as _time
+
+    a, procs, gate = acc
+    _ringing(monkeypatch, a)
+    a._hub.video_active = False
+    video_ready = [False]
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: video_ready[0])
+    monkeypatch.setitem(hk.sip.pending_incoming, "active", True)
+    monkeypatch.setitem(hk.sip.pending_incoming, "early", False)
+    monkeypatch.setitem(hk.sip.pending_incoming, "resp", "SIP/2.0 180 Ringing\r\n")
+    # Keep real VIDEO_WAIT = 2.0 s to prove we do NOT stall for it!
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 2.0)
+
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        t0 = _time.monotonic()
+        assert await a.start_stream(info, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+        })
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 0.5, f"should skip 2 s VIDEO_WAIT, took {elapsed:.2f}s"
+        assert "answer" not in a._hub.log
+        assert info.get("video") is FakeVideo.instances[0]
+        assert info.get("placeholder_proc") is not None
+        assert not closed(info["v_sock"])
+
+        # User presses Talk -> answers -> ACK negotiates video and RTP arrives!
+        FakeBridge.instances[0].on_first_voice()
+        await asyncio.sleep(0.01)
+        assert "answer" in a._hub.log
+        a._hub.video_active = True
+        video_ready[0] = True
+
+        for _ in range(50):
+            if info.get("video_tc") is not None:
+                break
+            await asyncio.sleep(0.01)
+
+        tc = a._transcoder
+        assert tc is not None and tc.max_bitrate == 132
+        assert info.get("video_tc") is tc
+        assert info.get("placeholder_proc") is None
+        assert FakeVideo.instances[0].on_live in tc.sinks
+        assert len(FakeVideo.instances[0].switches) == 1
+
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())

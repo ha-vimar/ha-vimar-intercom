@@ -719,3 +719,69 @@ def test_immediate_sr_on_ssrc_swap_and_clock_reanchor_and_monotonic_delta(rig, m
     sr = dv._sender_report()
     assert struct.unpack_from("!I", sr, 16)[0] == 100000 + int(0.25 * 90000)
 
+
+def test_switch_source_compresses_replacement_gop_keeps_seq_nack_and_sends_sr(rig, monkeypatch):
+    """Switching sources mid-stream must compress an 800 ms replacement GOP
+    onto adjacent 90 kHz ticks (~66.8 ms advance instead of 866.7 ms), keep
+    SSRC + monotonic SRTP seqs + pre-switch NACK cache, drop old-SSRC
+    stragglers, and emit an immediate RTCP Sender Report."""
+    dv, received, run, phone, ours, loop = rig
+    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    clock = [200.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    at(200.0, dv.begin, [panel(10, 90000, IDR_A, marker=True, ssrc=0x1111)], [])
+    at(200.0 + 1 / 15, dv.on_live, panel(11, 96000, P1, marker=True, ssrc=0x1111))
+    before_rtp, _ = received()
+    assert len(before_rtp) == 2
+    first_sent_seq = seq(before_rtp[0])
+    last_before_seq = seq(before_rtp[-1])
+    last_before_ts = ts(before_rtp[-1])
+
+    # Replacement GOP from a new encoder SSRC spanning 800 ms (13 frames @ 15 fps).
+    new_gop = [
+        panel(500 + i, 1000 + i * 6000, IDR_A if i == 0 else P1, marker=True, ssrc=0x2222)
+        for i in range(13)
+    ]
+    at(200.0 + 1 / 15 + 0.005, dv.switch_source, new_gop, [])
+    # Old-SSRC straggler must be dropped during OLD_STREAM_GRACE.
+    at(200.0 + 1 / 15 + 0.01, dv.on_live, panel(12, 102000, P2, marker=True, ssrc=0x1111))
+    # First live packet after the replacement GOP advances cleanly by 6000 ticks.
+    at(200.0 + 2 / 15, dv.on_live, panel(513, 1000 + 13 * 6000, P2, marker=True, ssrc=0x2222))
+
+    after_rtp, after_rtcp = received()
+    assert dv.stats["late_dropped"] == 1
+    assert len(after_rtp) == 14  # 13 replacement GOP + 1 live
+    assert any(r[1] == 200 for r in after_rtcp), "immediate SR sent on switch_source"
+    # Outgoing SSRC preserved and seqs strictly consecutive across the switch.
+    assert all(struct.unpack_from("!I", p, 8)[0] == SSRC for p in after_rtp)
+    seqs = [last_before_seq] + [seq(p) for p in after_rtp]
+    for prev_s, cur_s in zip(seqs, seqs[1:], strict=False):
+        assert ((cur_s - prev_s) & 0xFFFF) == 1
+    # Replacement GOP compressed: 6000 ticks (1 frame) + 12 adjacent ticks = 6012 ticks (~66.8 ms).
+    gop_advance = (ts(after_rtp[12]) - last_before_ts) & 0xFFFFFFFF
+    assert gop_advance == video._FRAME_TICKS + 12
+    assert ((ts(after_rtp[13]) - ts(after_rtp[12])) & 0xFFFFFFFF) == 6000
+
+    # Pre-switch NACK cache entry is still preserved and retransmitted on NACK.
+    # RFC 4585 NACK: 12-byte header (V/FMT/PT/len + sender SSRC + media SSRC) + 4-byte FCI (PID + BLP).
+    nack = struct.pack("!BBHIIHH", 0x81, 205, 3, 0x5555, SSRC, first_sent_seq, 0)
+    phone.sendto(dv.phone_rtcp.protect(nack), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["nack_we_had"] == 1 and dv.stats["retransmitted"] == 1
+
+    # Empty switch_source([]) followed by a new SSRC continues seq/ts smoothly.
+    prev_last_seq = dv._last_seq
+    prev_last_ts = dv._last_ts
+    at(201.0, dv.switch_source, [], [])
+    at(201.05, dv.on_live, panel(42, 77777, IDR_A, marker=True, ssrc=0x3333))
+    empty_rtp, _ = received()
+    assert len(empty_rtp) >= 1
+    assert ((seq(empty_rtp[-1]) - prev_last_seq) & 0xFFFF) == 1
+    assert ((ts(empty_rtp[-1]) - prev_last_ts) & 0xFFFFFFFF) == video._FRAME_TICKS
+

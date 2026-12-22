@@ -176,21 +176,102 @@ class DirectVideo:
         self._send_sr()
         self._sr_task = asyncio.get_running_loop().create_task(self._sr_loop())
 
+    def switch_source(self, backlog: list[bytes], prefix: list[bytes] | None = None) -> None:
+        """Seamlessly switch DirectVideo to a replacement H.264 RTP source
+        (new transcoder, direct panel fallback, or 180-ring video upgrade).
+
+        Preserves our outgoing SSRC, monotonic SRTP sequence numbers, and
+        NACK retransmission cache; compresses the replacement GOP into adjacent
+        90 kHz ticks starting immediately after the previous live frame (rather
+        than replaying the historical GOP span onto the live timeline); anchors
+        subsequent live packets to the replacement GOP's end; and sends an
+        immediate RTCP Sender Report so iOS/HomeHub lip-sync stays locked.
+        """
+        prefix = list(prefix or [])
+        backlog = list(backlog)
+        packets = prefix + backlog
+        prev_ssrc = self._panel_ssrc
+        now = time.monotonic()
+
+        if self._last_ts is None:
+            base_ts = self._ts_base
+        else:
+            elapsed_ticks = (
+                round(max(0.0, now - self._last_pkt_mono) * _VIDEO_CLOCK)
+                if self._last_pkt_mono is not None else _FRAME_TICKS
+            )
+            step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, elapsed_ticks))
+            base_ts = (self._last_ts + step) & _MASK32
+
+        self._ts_map.clear()
+        if backlog:
+            new_ssrc = _ssrc(backlog[-1])
+            if prev_ssrc is not None and new_ssrc != prev_ssrc:
+                self._old_ssrc = prev_ssrc
+                self._old_until = now + OLD_STREAM_GRACE
+            first_seq = _seq(backlog[0])
+            if self._last_seq is not None:
+                # Start strictly one sequence past the highest packet already
+                # encrypted so we never reuse an SRTP index (AES-CTR IV).
+                next_seq = (self._last_seq + 1) & 0xFFFF
+                prefix_base = next_seq
+                self._seq_off = (next_seq + len(prefix) - first_seq) & 0xFFFF
+            else:
+                prefix_base = (first_seq + self._seq_off - len(prefix)) & 0xFFFF
+            k = 0
+            for pkt in packets:
+                panel_ts = _ts(pkt)
+                if panel_ts not in self._ts_map:
+                    self._ts_map[panel_ts] = (base_ts + k) & _MASK32
+                    k += 1
+            for i, pkt in enumerate(prefix):
+                self._send(pkt, self._ts_map[_ts(pkt)], (prefix_base + i) & 0xFFFF)
+            for pkt in backlog:
+                self._send(pkt, self._ts_map[_ts(pkt)])
+            last = backlog[-1]
+            self._anchor = (_ts(last), self._ts_map[_ts(last)])
+            self._panel_max_seq = _seq(last)
+            self._panel_ssrc = new_ssrc
+            self._clock_base_ts = self._last_ts
+            self._clock_base_at = self._last_pkt_mono
+            self.stats["backlog"] += len(packets)
+        else:
+            # Switching before the new source has a cached GOP: fence off the
+            # old SSRC and let the first arriving live packet anchor cleanly.
+            if prev_ssrc is not None:
+                self._old_ssrc = prev_ssrc
+                self._old_until = now + OLD_STREAM_GRACE
+            self._panel_ssrc = None
+            self._anchor = None
+            self._panel_max_seq = None
+            self._clock_base_ts = None
+            self._clock_base_at = None
+
+        self._send_sr()
+        if self._sr_task is None:
+            self._sr_task = asyncio.get_running_loop().create_task(self._sr_loop())
+
     def on_live(self, packet: bytes) -> None:
         """A live packet from the panel, as it arrives."""
         if len(packet) < 12:
             return
         ssrc = _ssrc(packet)
         ssrc_swapped = False
+        if ssrc == self._old_ssrc and ssrc != self._panel_ssrc and time.monotonic() < self._old_until:
+            # A late packet of the stream we just left. Followed, it
+            # re-anchored our clock to the old stream and the next packet
+            # of the new one re-anchored it back: two jumps per straggler.
+            self.stats["late_dropped"] += 1
+            return
         if self._panel_ssrc is None:
-            self._panel_ssrc = ssrc
+            if self._last_ts is not None or self._last_seq is not None:
+                # Arriving after switch_source([]) on an already-live session:
+                # continue our outgoing sequence and clock smoothly.
+                self._follow_new_stream(packet)
+                ssrc_swapped = True
+            else:
+                self._panel_ssrc = ssrc
         elif ssrc != self._panel_ssrc:
-            if ssrc == self._old_ssrc and time.monotonic() < self._old_until:
-                # A late packet of the stream we just left. Followed, it
-                # re-anchored our clock to the old stream and the next packet
-                # of the new one re-anchored it back: two jumps per straggler.
-                self.stats["late_dropped"] += 1
-                return
             self._follow_new_stream(packet)
             ssrc_swapped = True
         seq = _seq(packet)
@@ -280,7 +361,8 @@ class DirectVideo:
         carries on from where it was, one frame later."""
         _LOGGER.info("HomeKit: the panel video restarted (SSRC %08x → %08x), following it",
                      self._panel_ssrc or 0, _ssrc(packet))
-        self._old_ssrc, self._old_until = self._panel_ssrc, time.monotonic() + OLD_STREAM_GRACE
+        if self._panel_ssrc is not None:
+            self._old_ssrc, self._old_until = self._panel_ssrc, time.monotonic() + OLD_STREAM_GRACE
         self._panel_ssrc = _ssrc(packet)
         next_ts = (self._ts_base if self._last_ts is None
                    else (self._last_ts + _FRAME_TICKS) & _MASK32)

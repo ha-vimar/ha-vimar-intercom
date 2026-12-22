@@ -144,13 +144,15 @@ def _gop_in_sequence_order() -> list[bytes]:
 def gop_has_keyframe() -> bool:
     """True when the cached group holds a WHOLE IDR, not only its first pieces.
 
-    An IDR split in FU-A counts only with both its start and its end fragment:
-    the phone silently drops a truncated IDR and stays black until the next
-    natural keyframe, three seconds later. media_handler caches the group in
-    ARRIVAL order, so it is put in sequence order first: only then does the
-    start fragment come before the end.
+    An IDR split in FU-A counts only when its start, every intervening
+    fragment, and its end fragment are present with matching SSRC, timestamp,
+    and contiguous 16-bit RTP sequence numbers (tolerating duplicates): a
+    missing middle fragment leaves the phone black until the next natural
+    keyframe, three seconds later. media_handler caches the group in ARRIVAL
+    order, so it is put in sequence order first so reordered fragments assemble
+    before validation.
     """
-    started = False
+    idr_state: tuple[int, int, int] | None = None  # (ssrc, ts, expected_seq)
     for rtp in _gop_in_sequence_order():
         bounds = media.rtp_payload_bounds(rtp)
         if bounds is None:
@@ -159,22 +161,38 @@ def gop_has_keyframe() -> bool:
         if payload[0] & 0x1F != 28:            # single NAL or STAP-A
             if 5 in _nal_types(rtp):
                 return True
+            idr_state = None
             continue
         if len(payload) < 2:
+            idr_state = None
             continue
         fu = payload[1]
         if fu & 0x1F != 5:
+            idr_state = None
             continue
+        seq, ts, ssrc = struct.unpack_from("!HII", rtp, 2)
         if fu & 0x80:
-            started = True
-        elif fu & 0x40 and started:
-            return True
+            if fu & 0x40:
+                return True
+            idr_state = (ssrc, ts, (seq + 1) & 0xFFFF)
+        elif idr_state is not None:
+            open_ssrc, open_ts, expected_seq = idr_state
+            if ssrc != open_ssrc or ts != open_ts:
+                idr_state = None
+            elif seq == expected_seq:
+                if fu & 0x40:
+                    return True
+                idr_state = (open_ssrc, open_ts, (seq + 1) & 0xFFFF)
+            elif seq != (expected_seq - 1) & 0xFFFF:
+                # Gap inside the fragmented IDR (e.g. 100 start, 101 lost, 102 end).
+                idr_state = None
     return False
 
 
 def gop_for_direct_video() -> tuple[list[bytes], list[bytes]]:
     """(prefix, group): the last keyframe group in sequence order, plus SPS/PPS
-    when it lacks them, placed right before the group's first packet.
+    when it lacks either parameter set, placed right before the group's first
+    packet.
 
     Taken with no await in between by the caller, together with adding its
     sink, so the replayed group and the live packets meet without a gap.
@@ -182,8 +200,16 @@ def gop_for_direct_video() -> tuple[list[bytes], list[bytes]]:
     gop = _gop_in_sequence_order()
     if not gop:
         return [], []
-    if any(7 in _nal_types(p) for p in gop):
-        return [], gop
+    has_sps = False
+    has_pps = False
+    for p in gop:
+        types = _nal_types(p)
+        if 7 in types:
+            has_sps = True
+        if 8 in types:
+            has_pps = True
+        if has_sps and has_pps:
+            return [], gop
     sps, pps = parameter_sets()
     return ([_stap_a(sps, pps, gop[0])] if sps and pps else []), gop
 

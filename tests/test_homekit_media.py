@@ -784,3 +784,45 @@ def test_video_negotiated_reflects_active_remote_video_addr(monkeypatch):
     proto.remote_addr = ("192.0.2.1", 4002)
     assert hkm.video_negotiated(types.SimpleNamespace(video_active=True))
     assert not hkm.video_negotiated(types.SimpleNamespace(video_active=False))
+
+
+def test_fu_a_idr_rejects_missing_middle_fragment_and_handles_wrap(monkeypatch):
+    """A fragmented IDR missing an intervening packet (100 start, 101 lost,
+    102 end) must NOT be reported as a complete keyframe; contiguous wraparound
+    (65534, 65535, 0) and harmless duplicates still pass."""
+    fu_start = rtp(100, bytes([0x7C, 0x85]) + b"\xaa" * 20, ts=9000, ssrc=0x1234)
+    fu_mid = rtp(101, bytes([0x7C, 0x05]) + b"\xbb" * 20, ts=9000, ssrc=0x1234)
+    fu_end = rtp(102, bytes([0x7C, 0x45]) + b"\xcc" * 20, ts=9000, ssrc=0x1234)
+    # Missing seq 101 -> incomplete!
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([fu_start, fu_end]))
+    assert not hkm.gop_has_keyframe()
+    # Mismatched timestamp or SSRC -> incomplete!
+    bad_ts_end = rtp(101, bytes([0x7C, 0x45]) + b"\xcc" * 20, ts=15000, ssrc=0x1234)
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([fu_start, bad_ts_end]))
+    assert not hkm.gop_has_keyframe()
+    bad_ssrc_end = rtp(101, bytes([0x7C, 0x45]) + b"\xcc" * 20, ts=9000, ssrc=0x9999)
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([fu_start, bad_ssrc_end]))
+    assert not hkm.gop_has_keyframe()
+    # Harmless duplicate fragment -> still valid!
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([fu_start, fu_mid, fu_mid, fu_end]))
+    assert hkm.gop_has_keyframe()
+    # 16-bit sequence wraparound: contiguous (65534, 65535, 0) passes, gap (65535, 1) fails.
+    w0 = rtp(65534, bytes([0x7C, 0x85]) + b"\xaa" * 10, ts=9000, ssrc=0x1234)
+    w1 = rtp(65535, bytes([0x7C, 0x05]) + b"\xbb" * 10, ts=9000, ssrc=0x1234)
+    w2 = rtp(0, bytes([0x7C, 0x45]) + b"\xcc" * 10, ts=9000, ssrc=0x1234)
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([w2, w0, w1]))
+    assert hkm.gop_has_keyframe()
+    w_gap_start = rtp(65535, bytes([0x7C, 0x85]) + b"\xaa" * 10, ts=9000, ssrc=0x1234)
+    w_gap_end = rtp(1, bytes([0x7C, 0x45]) + b"\xcc" * 10, ts=9000, ssrc=0x1234)
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([w_gap_start, w_gap_end]))
+    assert not hkm.gop_has_keyframe()
+
+
+def test_gop_with_sps_without_pps_still_prepends_cached_stap_a(monkeypatch):
+    """Presence of SPS alone without PPS must NOT suppress prepending the
+    cached STAP-A (SPS+PPS) prefix."""
+    gop = [rtp(9, SPS), rtp(10, b"\x65" + b"\xaa" * 50)]
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto(gop))
+    prefix, out_gop = hkm.gop_for_direct_video()
+    assert out_gop == gop
+    assert len(prefix) == 1 and hkm._nal_types(prefix[0]) == [7, 8]

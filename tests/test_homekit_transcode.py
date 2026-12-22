@@ -15,12 +15,12 @@ def rtp(payload: bytes, seq: int = 1) -> bytes:
     return bytes([0x80, 96]) + struct.pack("!HII", seq, 0, 1) + payload
 
 
-STAP_SPS_PPS = rtp(b"\x78" + b"\x00\x02\x67\x42" + b"\x00\x02\x68\xce")
-IDR_START = rtp(b"\x7c\x85" + b"\xaa" * 20)
-IDR_MID = rtp(b"\x7c\x05" + b"\xbb" * 20)
-IDR_END = rtp(b"\x7c\x45" + b"\xcc" * 20)
-IDR_SINGLE = rtp(b"\x65" + b"\xdd" * 20)
-P_FRAME = rtp(b"\x41" + b"\xee" * 20)
+STAP_SPS_PPS = rtp(b"\x78" + b"\x00\x02\x67\x42" + b"\x00\x02\x68\xce", seq=1)
+IDR_START = rtp(b"\x7c\x85" + b"\xaa" * 20, seq=2)
+IDR_MID = rtp(b"\x7c\x05" + b"\xbb" * 20, seq=3)
+IDR_END = rtp(b"\x7c\x45" + b"\xcc" * 20, seq=4)
+IDR_SINGLE = rtp(b"\x65" + b"\xdd" * 20, seq=5)
+P_FRAME = rtp(b"\x41" + b"\xee" * 20, seq=6)
 
 
 class TestNalTypes:
@@ -76,6 +76,34 @@ class TestEncodedGop:
         g.add(STAP_SPS_PPS)
         g.add(IDR_END)
         assert not g.has_keyframe
+
+    def test_missing_middle_fragment_rejected_and_wrap_accepted(self):
+        """EncodedGop requires contiguous 16-bit sequence numbers, matching
+        timestamp, and matching SSRC across an FU-A IDR."""
+        def pkt(seq, payload, ts=9000, ssrc=1):
+            return bytes([0x80, 96]) + struct.pack("!HII", seq, ts, ssrc) + payload
+
+        # Gap: 100 start, 101 missing, 102 end -> rejected.
+        g = tc.EncodedGop()
+        g.add(STAP_SPS_PPS)
+        g.add(pkt(100, b"\x7c\x85" + b"\xaa" * 10))
+        g.add(pkt(102, b"\x7c\x45" + b"\xcc" * 10))
+        assert not g.has_keyframe
+
+        # Mismatched timestamp -> rejected.
+        g2 = tc.EncodedGop()
+        g2.add(STAP_SPS_PPS)
+        g2.add(pkt(100, b"\x7c\x85" + b"\xaa" * 10, ts=9000))
+        g2.add(pkt(101, b"\x7c\x45" + b"\xcc" * 10, ts=15000))
+        assert not g2.has_keyframe
+
+        # 16-bit wraparound (65534, 65535, 0) -> accepted.
+        g3 = tc.EncodedGop()
+        g3.add(STAP_SPS_PPS)
+        g3.add(pkt(65534, b"\x7c\x85" + b"\xaa" * 10))
+        g3.add(pkt(65535, b"\x7c\x05" + b"\xbb" * 10))
+        g3.add(pkt(0, b"\x7c\x45" + b"\xcc" * 10))
+        assert g3.has_keyframe
 
 
 def test_the_panel_video_is_read_on_loopback_from_a_private_sdp(monkeypatch, assert_private_mode):
@@ -958,4 +986,35 @@ def test_transcoder_closes_seq_gap_only_on_mid_stream_sps_change(caplog):
     stap_320 = b"\x78" + len(sps_320).to_bytes(2, "big") + sps_320
     t.feed(mk(125, 104400, stap_320))
     assert st.unpack_from("!H", sent[-1], 2)[0] == 113
+
+
+def test_transcoder_on_keyframe_fires_after_existing_sinks_once():
+    """Transcoder.on_keyframe fires once when gop.has_keyframe transitions
+    False -> True, AFTER forwarding the completing packet to existing sinks, so
+    a newly promoted sink that replays gop.packets and registers via add_sink
+    never receives the IDR end fragment twice."""
+    t = tc.Transcoder(b"\x67\x42\xc0\x1f", b"\x68\xee\x01\x44")
+    t._feed.close()
+    existing_seen: list[bytes] = []
+    promoted_seen: list[bytes] = []
+    fired: list[int] = []
+    t.add_sink(existing_seen.append)
+
+    def _promote(enc):
+        fired.append(len(enc.gop.packets))
+        promoted_seen.extend(enc.gop.packets)
+        enc.add_sink(promoted_seen.append)
+
+    t.on_keyframe = _promote
+    addr = ("127.0.0.1", 5555)
+    t._from_encoder(STAP_SPS_PPS, addr)
+    t._from_encoder(IDR_START, addr)
+    t._from_encoder(IDR_MID, addr)
+    assert fired == []
+    t._from_encoder(IDR_END, addr)
+    assert fired == [4]
+    assert promoted_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END]
+    t._from_encoder(P_FRAME, addr)
+    assert promoted_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
+    assert existing_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
 

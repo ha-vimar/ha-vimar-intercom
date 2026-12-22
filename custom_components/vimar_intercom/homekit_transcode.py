@@ -274,7 +274,10 @@ class EncodedGop:
 
     def __init__(self) -> None:
         self.packets: list[bytes] = []
-        self._idr_open = False
+        # Tracks an in-progress FU-A IDR fragment sequence as
+        # (ssrc, ts, expected_seq) so missing middle packets never mark
+        # has_keyframe True.
+        self._idr_state: tuple[int, int, int] | None = None
         self.has_keyframe = False
         # Too long a group was dropped: nothing is kept until the next SPS.
         self._overflow = False
@@ -284,31 +287,52 @@ class EncodedGop:
         if 7 in types:
             self.packets = []
             self.has_keyframe = False
-            self._idr_open = False
+            self._idr_state = None
             self._overflow = False
         elif self._overflow:
             return
         elif len(self.packets) >= GOP_MAX_PACKETS:
             self.packets = []
             self.has_keyframe = False
-            self._idr_open = False
+            self._idr_state = None
             self._overflow = True
             return
         self.packets.append(packet)
-        if self.has_keyframe or 5 not in types:
+        if self.has_keyframe:
+            return
+        if 5 not in types:
+            self._idr_state = None
             return
         bounds = media.rtp_payload_bounds(packet)
         if bounds is None:
+            self._idr_state = None
             return
         payload = packet[bounds[0]:bounds[1]]
         if (payload[0] & 0x1F) == 28 and len(payload) >= 2:
             fu = payload[1]
+            seq, ts, ssrc = struct.unpack_from("!HII", packet, 2)
             if fu & 0x80:
-                self._idr_open = True
-            if fu & 0x40 and self._idr_open:
-                self.has_keyframe = True
+                if fu & 0x40:
+                    self.has_keyframe = True
+                    self._idr_state = None
+                else:
+                    self._idr_state = (ssrc, ts, (seq + 1) & 0xFFFF)
+            elif self._idr_state is not None:
+                open_ssrc, open_ts, expected_seq = self._idr_state
+                if ssrc != open_ssrc or ts != open_ts:
+                    self._idr_state = None
+                elif seq == expected_seq:
+                    if fu & 0x40:
+                        self.has_keyframe = True
+                        self._idr_state = None
+                    else:
+                        self._idr_state = (open_ssrc, open_ts, (seq + 1) & 0xFFFF)
+                elif seq != (expected_seq - 1) & 0xFFFF:
+                    # Missing middle fragment inside FU-A IDR.
+                    self._idr_state = None
         else:
             self.has_keyframe = True
+            self._idr_state = None
 
 
 class Transcoder:
@@ -351,6 +375,10 @@ class Transcoder:
         self._on_ready = None
         # Optional callback invoked if ffmpeg exits unexpectedly while active.
         self.on_exit = None
+        # Optional callback invoked whenever the encoder completes a keyframe
+        # (gop.has_keyframe transitions False -> True), allowing direct-fallback
+        # sessions to promote back onto the transcoder immediately.
+        self.on_keyframe = None
         # The panel stream (media_handler's video protocol: one per hub, the
         # same for every call) whose packets feed this transcoder. Set by
         # whoever attaches it, to detach it from the same place.
@@ -852,12 +880,22 @@ class Transcoder:
             fed = self._fed_at((ts - self._out_first_ts) & 0xFFFFFFFF)
             if fed is not None and len(self.frame_delays) < FRAME_DELAY_SAMPLES:
                 self.frame_delays.append(time.monotonic() - fed)
+        had_keyframe = self.gop.has_keyframe
         self.gop.add(data)
         for sink in tuple(self._sinks):
             try:
                 sink(data)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Forwarding the transcoded video failed")
+        # Fire on_keyframe AFTER forwarding to existing sinks so a newly
+        # promoted direct-fallback session (which replays self.gop.packets
+        # including ``data`` and then attaches via add_sink) never receives
+        # ``data`` twice.
+        if not had_keyframe and self.gop.has_keyframe and self.on_keyframe is not None:
+            try:
+                self.on_keyframe(self)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Transcoder on_keyframe callback failed")
 
     def add_sink(self, sink) -> None:
         self._sinks.append(sink)

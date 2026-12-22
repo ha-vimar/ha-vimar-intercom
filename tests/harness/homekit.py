@@ -14,6 +14,7 @@ class FakeVideo:
 
     def __init__(self, *_a):
         self.stopped = 0
+        self.switches: list = []
         FakeVideo.instances.append(self)
 
     async def open(self):
@@ -21,6 +22,11 @@ class FakeVideo:
 
     def begin(self, *_a):
         pass
+
+    def switch_source(self, backlog, prefix=None):
+        self.switches.append((list(backlog), list(prefix or [])))
+        for pkt in list(prefix or []) + list(backlog):
+            self.on_live(pkt)
 
     def on_live(self, *_a):
         pass
@@ -151,6 +157,7 @@ class FakeTranscoder:
         self.max_fps = max_fps
         self.fixed_canvas = fixed_canvas
         self.on_exit = None
+        self.on_keyframe = None
         self.sinks: list = []
         self.gop = type("G", (), {"has_keyframe": True, "packets": []})()
         FakeTranscoder.instances.append(self)

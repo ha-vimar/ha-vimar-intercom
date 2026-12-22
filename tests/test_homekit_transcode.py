@@ -6,6 +6,7 @@ keyframe, the phone has nothing to decode.
 """
 import struct
 
+import pytest
 from harness.homekit import FakeSdpFfmpeg  # noqa: E402
 
 from custom_components.vimar_intercom import homekit_transcode as tc
@@ -1055,3 +1056,144 @@ def test_snapshot_branch_uses_immediate_select_and_standby_omits_mjpeg(monkeypat
     assert "mjpeg" not in s_args and "image2pipe" not in s_args and "pipe:1" not in s_args
     assert s_kw["stdout"] is asyncio.subprocess.DEVNULL
 
+
+
+# ─── Early frame flush (AUD) ─────────────────────────────────────────────────
+
+AUD = b"\x00\x00\x00\x01\x09\xf0"
+
+
+def _capturing(**kw):
+    """A transcoder that records what it hands to ffmpeg."""
+    sent: list[bytes] = []
+    t = tc.Transcoder(None, None, **kw)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda _s, d, _a: sent.append(d), "close": lambda _s: None})()
+    return t, sent
+
+
+def _pkt(payload, seq=1, ts=9000, marker=True, ssrc=0x1111, first=0x80, header=b"", pad=b""):
+    return (struct.pack("!BBHII", first, (0x80 if marker else 0) | 96, seq, ts, ssrc)
+            + header + payload + pad)
+
+
+@pytest.mark.parametrize("packet", [
+    _pkt(b"\x41\xaa"),                                                # P slice
+    _pkt(b"\x65\xaa"),                                                # IDR slice
+    _pkt(b"\x7c\x45\xaa"),                                            # last fragment of an IDR
+    _pkt(b"\x5c\x41\xaa"),                                            # last fragment of a P slice
+    _pkt(b"\x41\xaa", first=0x82, header=bytes(8)),                   # two CSRCs
+    _pkt(b"\x41\xaa", first=0x90, header=b"\xbe\xde\x00\x01" + bytes(4)),   # header extension
+], ids=["p", "idr", "fua-idr-end", "fua-p-end", "csrc", "extension"])
+def test_the_last_packet_of_a_frame_closes_it_for_the_parser(packet):
+    t, sent = _capturing()
+    t._send(packet)
+    assert sent == [packet + AUD]
+
+
+@pytest.mark.parametrize("packet", [
+    _pkt(b"\x41\xaa", marker=False),                                  # not the last packet
+    _pkt(b"\x7c\x05\xaa"),                                            # middle fragment
+    _pkt(b"\x7c\x47\xaa"),                                            # last fragment of an SPS
+    _pkt(b"\x7c"),                                                     # truncated FU-A
+    _pkt(b"\x78\x00\x02\x41\xaa"),                                    # STAP-A: length-prefixed NALs
+    _pkt(b"\x67\x42"), _pkt(b"\x68\xce"), _pkt(b"\x06\x05"), _pkt(b"\x09\xf0"),
+    _pkt(b"\x41\xaa", first=0xA0, pad=b"\x00\x00\x03"),               # padding after the NAL
+    _pkt(b""),                                                         # no payload
+    _pkt(b"\x41\xaa", first=0x90, header=b"\xbe\xde\x00\x09"),        # extension past the end
+    # A CSRC whose first byte looks like a P slice in front of an SPS.
+    _pkt(b"\x67\x42", first=0x81, header=b"\x41\x00\x00\x00"),
+], ids=["no-marker", "fua-middle", "fua-sps", "fua-truncated", "stap-a", "sps", "pps", "sei", "aud",
+        "padded", "empty", "bad-extension", "csrc-lookalike"])
+def test_any_other_packet_reaches_ffmpeg_untouched(packet):
+    t, sent = _capturing()
+    t._send(packet)
+    assert sent == [packet]
+
+
+def test_a_panel_that_marks_every_slice_turns_the_flush_off_for_that_stream(caplog):
+    t, sent = _capturing()
+    with caplog.at_level("DEBUG", logger=tc.__name__):
+        t._send(_pkt(b"\x41\x01", seq=1, ts=9000))
+        t._send(_pkt(b"\x41\x02", seq=2, ts=9000))         # same frame, after its marker
+        t._send(_pkt(b"\x41\x03", seq=3, ts=15000))
+        t._send(_pkt(b"\x41\x04", seq=4, ts=15000))
+    assert [p.endswith(AUD) for p in sent] == [True, False, False, False]
+    assert caplog.text.count("early frame flush off") == 1
+    # Another leg is another encoder: it gets its own chance.
+    t._send(_pkt(b"\x41\x05", seq=900, ts=77, ssrc=0x2222))
+    assert sent[-1].endswith(AUD)
+
+
+def test_a_marked_slice_overtaken_by_the_next_one_counts_too():
+    t, sent = _capturing()
+    t._send(_pkt(b"\x41\x02", seq=2))
+    t._send(_pkt(b"\x41\x01", seq=1))
+    t._send(_pkt(b"\x41\x03", seq=3, ts=15000))
+    assert [p.endswith(AUD) for p in sent] == [True, False, False]
+
+
+def test_relay_reordering_and_duplicates_do_not_turn_the_flush_off():
+    """The cloud relay swaps packets: an earlier fragment that arrives after
+    the marker of its frame is not a second end of the frame."""
+    t, sent = _capturing()
+    t._send(_pkt(b"\x7c\x81\x01", seq=65534, marker=False))
+    t._send(_pkt(b"\x7c\x41\x03", seq=0))                        # the end, early (and past the wrap)
+    t._send(_pkt(b"\x7c\x01\x02", seq=65535, marker=False))      # the middle, late
+    t._send(_pkt(b"\x7c\x41\x03", seq=0))                        # the end again
+    t._send(_pkt(b"\x41\x04", seq=1, ts=15000))
+    t._send(_pkt(b"\x7c\x01\x02", seq=65535, marker=False))      # later still, a frame behind
+    t._send(_pkt(b"\x41\x05", seq=2, ts=21000))
+    assert [p.endswith(AUD) for p in sent] == [False, True, False, True, True, False, True]
+
+
+def test_a_group_with_a_marker_on_every_slice_is_never_split():
+    """The opening keyframe is in the group: seen before it is fed, or the
+    view would start from a keyframe cut in two."""
+    t, sent = _capturing()
+    gop = [_pkt(b"\x65\x01", seq=1), _pkt(b"\x65\x02", seq=2), b"\x80short"]
+    t._backlog_fn = lambda: ([], gop)
+    t.begin()
+    t.feed(_pkt(b"\x41\x03", seq=3, ts=15000))
+    assert not any(p.endswith(AUD) for p in sent)
+
+    t2, sent2 = _capturing()
+    t2._backlog_fn = lambda: ([], [_pkt(b"\x65\x01", seq=1), _pkt(b"\x41\x02", seq=2, ts=15000)])
+    t2.begin()
+    t2.feed(_pkt(b"\x41\x03", seq=3, ts=21000))
+    assert [p.endswith(AUD) for p in sent2] == [True, True, True]
+
+
+def test_the_frame_delay_is_true_with_the_early_flush(monkeypatch):
+    """After an AUD ffmpeg stamps every frame with the timestamp of the one
+    before. Matched on its own timestamp a frame out after 5 ms read 72 ms."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t, _ = _capturing()
+    for i in range(6):
+        clock["t"] = i * 0.067
+        t._send(_pkt(b"\x7c\x81\x01", seq=2 * i, ts=9000 + i * 6000, marker=False))
+        t._send(_pkt(b"\x7c\x41\x02", seq=2 * i + 1, ts=9000 + i * 6000))
+        if i == 1:
+            continue                             # same timestamp as frame 0: `select` drops it
+        clock["t"] += 0.005
+        t._from_encoder(_pkt(b"\x41", ts=777 + max(0, i - 1) * 6000), ("127.0.0.1", 1))
+    assert [round(d * 1000) for d in t.frame_delays] == [5] * 5
+
+
+def test_the_frame_delay_follows_a_lost_marker_and_ignores_a_late_packet(monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t, _ = _capturing()
+
+    def feed(at, seq, ts, marker=True):
+        clock["t"] = at
+        t._send(_pkt(b"\x41\x01", seq=seq, ts=ts, marker=marker))
+
+    feed(1.0, 1, 0)
+    feed(2.0, 2, 6000, marker=False)     # comes out as 0, like the first: no entry
+    feed(3.0, 4, 12000)                  # nothing closed the frame before: its own timestamp
+    feed(3.5, 3, 6000, marker=False)     # late, a frame behind
+    feed(4.0, 5, 18000)                  # comes out as 12000... which is taken
+    feed(5.0, 6, 24000)
+    assert dict(t._in_at) == {0: 1.0, 12000: 3.0, 18000: 5.0}

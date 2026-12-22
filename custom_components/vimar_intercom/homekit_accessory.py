@@ -345,7 +345,7 @@ class VimarDoorbell(Camera):
         task.add_done_callback(done)
 
     def _retire_proc(self, proc) -> None:
-        self._retire(partial(stop_ffmpeg, proc))
+        self._retire(partial(stop_ffmpeg, proc, fast=True))
 
     def _advance_generation(self) -> None:
         """Take ownership of the old encoders before another call can start."""
@@ -2187,13 +2187,14 @@ class VimarDoorbell(Camera):
             # was attached just before start_stream saw stopping=True.
             self._detach_session_media(session_info)
             try:
-                await stop_ffmpeg(session_info.get("proc"))
+                # fast: these only write RTP, and our BYE to the panel comes after.
+                await stop_ffmpeg(session_info.get("proc"), fast=True)
                 placeholder_proc = (
                     session_info.pop("_pending_placeholder_proc", None)
                     or session_info.pop("placeholder_proc", None)
                 )
                 if placeholder_proc is not None:
-                    await stop_ffmpeg(placeholder_proc)
+                    await stop_ffmpeg(placeholder_proc, fast=True)
                 for task in session_info.get("tasks", []):
                     # Not the watcher that asked for this close: it still has
                     # to tell the phone that the slot is free.

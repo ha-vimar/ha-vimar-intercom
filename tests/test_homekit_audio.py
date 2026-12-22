@@ -1082,6 +1082,36 @@ class TestStoppingFfmpeg:
         self.stop(None)
 
 
+class TestStoppingFfmpegFast:
+    """An ffmpeg that only writes RTP has nothing to finish: SIGKILL at once."""
+
+    @staticmethod
+    def stop(proc):
+        async def run():
+            proc._exited = asyncio.Event()
+            await audio.stop_ffmpeg(proc, fast=True)
+        asyncio.run(run())
+
+    def test_killed_and_reaped_without_a_terminate(self):
+        p = _Stubborn(99)
+        self.stop(p)
+        assert p.calls == ["kill"] and p.returncode == -9
+
+    def test_one_already_gone_is_left_alone(self):
+        p = _Stubborn(0, gone=True)
+        self.stop(p)
+        assert p.calls == ["kill"]
+        done = _Stubborn(0)
+        done.returncode = 0
+        self.stop(done)
+        assert done.calls == []
+        asyncio.run(audio.stop_ffmpeg(None, fast=True))
+
+    def test_only_an_explicit_fast_skips_the_polite_way(self):
+        with pytest.raises(TypeError):
+            asyncio.run(audio.stop_ffmpeg(_Stubborn(0), True))
+
+
 def test_port_bound_sees_a_taken_port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))

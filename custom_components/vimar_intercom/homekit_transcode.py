@@ -621,7 +621,7 @@ class Transcoder:
             await asyncio.sleep(0.01)
             waited += 0.01
         if not self.running or not port_bound(self._in_port):
-            await stop_ffmpeg(self._proc)
+            await stop_ffmpeg(self._proc, fast=True)
             return False
         self._backlog_fn, self._on_ready = backlog_fn, on_ready
         if defer:
@@ -1041,8 +1041,9 @@ class Transcoder:
         self._sdp = ""
         try:
             # ffmpeg first: its readers drain stdout and stderr until it is gone,
-            # so it never blocks on a full pipe while it shuts down.
-            await stop_ffmpeg(self._proc)
+            # so it never blocks on a full pipe while it shuts down. fast: it only
+            # writes RTP and a pipe of pictures, there is no file to finish.
+            await stop_ffmpeg(self._proc, fast=True)
         finally:
             for task in self._tasks:
                 task.cancel()

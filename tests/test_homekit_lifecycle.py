@@ -3910,3 +3910,30 @@ def test_late_offerless_ack_on_open_survives_encoder_spawn_errors(transcoding, a
         await a._stop_transcoder()
 
     asyncio.run(scenario())
+
+
+def test_closing_a_view_kills_its_rtp_only_ffmpegs_at_once(acc):
+    """No SIGTERM and wait: they have no file to finish, and the BYE that frees
+    the panel for the next call comes after them."""
+    a, _procs, _gate = acc
+    signals = []
+
+    class Proc(FakeProc):
+        def terminate(self):
+            signals.append("terminate")
+            super().terminate()
+
+        def kill(self):
+            signals.append("kill")
+            self.returncode = -9
+            self._done.set()
+
+    async def scenario():
+        info = session()
+        info.update(proc=Proc(), placeholder_proc=Proc())
+        await a._do_close(info)
+        a._retire_proc(Proc())
+        await asyncio.gather(*a._tasks)
+
+    asyncio.run(scenario())
+    assert signals == ["kill"] * 3

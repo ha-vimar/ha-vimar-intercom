@@ -454,7 +454,7 @@ class AudioBridge:
         if proc.returncode is not None or self._stopping or not port_bound(self._talk_port):
             if self._talk_proc is proc:
                 self._talk_proc = None
-            await stop_ffmpeg(proc)
+            await stop_ffmpeg(proc, fast=True)
             return False
         self._talk_ready = True
         while self._talk_pending and self._talk_tr:
@@ -919,17 +919,24 @@ class AudioBridge:
                      self.stats["auth_fail"], self.stats["replayed"], self.stats["pcm_frames"])
 
 
-async def stop_ffmpeg(proc) -> None:
+async def stop_ffmpeg(proc, *, fast: bool = False) -> None:
     """Stop ffmpeg for real, and quickly.
 
     Once initialised, ffmpeg ignores a single SIGTERM while it sits in the UDP
     poll (its interrupt check wants two signals), which cost three seconds per
     close. So: one SIGTERM, a short wait, a second one, then SIGKILL.
+
+    ``fast``: SIGKILL at once, for an ffmpeg that only writes RTP or a pipe. It
+    has no file to finish, and the polite way cost it 150-220 ms every time
+    (the BYE to the panel waits behind it when a view closes). Never for one
+    that writes a file: an MP4 without its trailer cannot be played.
     """
     if not proc or proc.returncode is not None:
         return
     try:
-        for signal_, wait in ((proc.terminate, 0.1), (proc.terminate, 2.0), (proc.kill, None)):
+        steps = ((proc.kill, None),) if fast else (
+            (proc.terminate, 0.1), (proc.terminate, 2.0), (proc.kill, None))
+        for signal_, wait in steps:
             try:
                 signal_()
             except ProcessLookupError:

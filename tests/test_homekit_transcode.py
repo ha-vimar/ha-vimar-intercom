@@ -498,9 +498,9 @@ def test_transcoder_start_stops_proc_on_bind_timeout_and_cleans_sdp_on_cancel(mo
             super().__init__()
             self.stopped = False
 
-        def terminate(self):
+        def kill(self):    # SIGKILL: there is no file to finish
             self.stopped = True
-            super().terminate()
+            super().kill()
 
     proc = HungProc()
 

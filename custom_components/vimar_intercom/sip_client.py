@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import re
@@ -608,6 +609,69 @@ async def _reconnect():
     return False
 
 
+# Maximum time a cloud TLS SIP write (lock acquisition + socket drain) may block
+# before treating the connection as wedged/half-open and triggering recovery.
+# Local UDP sends are non-blocking datagrams and keep their existing retransmit path.
+TLS_WRITE_TIMEOUT_S = 4.0
+
+# Optional per-transaction absolute loop-time deadline propagated from
+# _send_request() into send() without altering send(msg)'s 1-argument signature.
+_tls_write_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "vimar_tls_write_deadline", default=None,
+)
+
+
+def _fail_tls_writer(failed_writer, *, trigger_reconnect: bool = True) -> None:
+    """Close a stalled or broken cloud TLS writer without touching a newer
+    connection that may already have replaced it, wake pending SIP transactions,
+    and schedule coalesced reconnect."""
+    if R.USE_LOCAL_UDP or failed_writer is None or failed_writer is not writer:
+        return
+    _set_registered(False)
+    try:
+        failed_writer.close()
+    except Exception:
+        pass
+    for q in list(pending_responses.values()):
+        q.put_nowait(_CANCEL)
+    if trigger_reconnect and not reconnecting():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _reconnect_started()
+
+
+async def _write_tls_bounded(data: bytes, *, timeout: float | None = None,
+                             trigger_reconnect: bool = True) -> None:
+    """Acquire the shared SIP lock and drain ``data`` onto the cloud TLS writer
+    within a hard deadline so a half-open socket can never defeat transaction
+    timeouts or freeze the reader's CRLF keepalive."""
+    loop = asyncio.get_running_loop()
+    if timeout is None:
+        deadline_hint = _tls_write_deadline.get()
+        if deadline_hint is not None:
+            timeout = max(0.05, deadline_hint - loop.time())
+    budget = TLS_WRITE_TIMEOUT_S if timeout is None else max(0.05, min(TLS_WRITE_TIMEOUT_S, timeout))
+    deadline = loop.time() + budget
+    target_writer = writer
+    acquired = False
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=max(0.01, deadline - loop.time()))
+        acquired = True
+        target_writer = writer
+        if target_writer is None:
+            raise ConnectionError("SIP TLS writer not connected")
+        target_writer.write(data)
+        await asyncio.wait_for(target_writer.drain(), timeout=max(0.01, deadline - loop.time()))
+    except (TimeoutError, OSError, ConnectionError):
+        _fail_tls_writer(target_writer, trigger_reconnect=trigger_reconnect)
+        raise
+    finally:
+        if acquired:
+            lock.release()
+
+
 async def send(msg: str):
     first_line = msg.split("\r\n", 1)[0]
     _LOGGER.debug("[SIP >>>] %s", first_line)
@@ -618,9 +682,7 @@ async def send(msg: str):
             async with lock:
                 await loop.sock_sendto(_udp_sock, msg.encode(), _udp_target)
         else:
-            async with lock:
-                writer.write(msg.encode())
-                await writer.drain()
+            await _write_tls_bounded(msg.encode(), trigger_reconnect=True)
     except Exception as e:
         _LOGGER.error("[SIP >>>] send failed: %s", e)
         raise
@@ -896,12 +958,10 @@ async def reader_task():
                 rest = b""
             buf = rest
         except TimeoutError:
-            # Send CRLF keepalive (RFC 5626) to prevent proxy from
-            # considering TLS connection stale
+            # Send CRLF keepalive (RFC 5626) with a hard write deadline so a
+            # wedged TLS socket immediately fails keepalive and reconnects.
             try:
-                async with lock:
-                    writer.write(b"\r\n\r\n")
-                    await writer.drain()
+                await _write_tls_bounded(b"\r\n\r\n", trigger_reconnect=False)
             except Exception:
                 _LOGGER.warning("CRLF keepalive failed, reconnecting...")
                 await _reconnect_from_reader()
@@ -979,7 +1039,14 @@ async def _send_request(msg: str, cid: str, timeout: float = 15,
     next_tx = loop.time() + interval
     results: list[str] = []
     try:
-        await send(msg)  # anche un invio fallito toglie la coda (finally)
+        if R.USE_LOCAL_UDP:
+            await send(msg)  # anche un invio fallito toglie la coda (finally)
+        else:
+            deadline_tok = _tls_write_deadline.set(deadline)
+            try:
+                await send(msg)
+            finally:
+                _tls_write_deadline.reset(deadline_tok)
         if on_sent:
             on_sent()
         # Coda tolta da altri: BYE incrociati, handle_incoming_bye ha chiuso il dialogo e
@@ -1939,13 +2006,15 @@ async def do_hangup(on_local_end=None):
     # incrociato della targa trova ancora il dialogo (200, non 481).
     _set_in_call(False)
     _cancel_call_media_watchdog()
-    await media.stop_media()
-    await broadcast("call_ended", "Chiamata terminata")
-    await _send_authenticated_bye(cid, target_uri, route, to_hdr, from_hdr, on_sent=on_local_end)
-    if call_state["call_id"] == cid:
-        # Altrimenti BYE incrociati: handle_incoming_bye ha già ripulito, o è già
-        # arrivato altro (l'anteprima di uno squillo, un'altra chiamata).
-        _clear_call_state()
+    try:
+        await media.stop_media()
+        await broadcast("call_ended", "Chiamata terminata")
+        await _send_authenticated_bye(cid, target_uri, route, to_hdr, from_hdr, on_sent=on_local_end)
+    finally:
+        if call_state["call_id"] == cid:
+            # Altrimenti BYE incrociati: handle_incoming_bye ha già ripulito, o è già
+            # arrivato altro (l'anteprima di uno squillo, un'altra chiamata).
+            _clear_call_state()
 
 
 def _clear_call_state() -> None:
@@ -2282,14 +2351,38 @@ def _rx_packets() -> int:
 # the current dialog is dead.
 CALL_MEDIA_POLL_S = 1.0
 CALL_MEDIA_GAP_S = 8.0
+# Cloud-only deadline when a confirmed call with negotiated receive media never
+# receives its first RTP packet (avoids waiting for the 300 s hub safety cap).
+CALL_FIRST_MEDIA_TIMEOUT_S = 15.0
 DEAD_CALL_PREEMPT_S = 1.0
 _call_media_task: asyncio.Task | None = None
+
+
+def _has_negotiated_rx_media(remote_sdp: dict | None) -> bool:
+    """Whether ``remote_sdp`` negotiated at least one active stream that should
+    deliver RTP to us (port > 0 and remote direction neither inactive nor recvonly)."""
+    if not isinstance(remote_sdp, dict):
+        return False
+    for kind in ("audio", "video"):
+        section = remote_sdp.get(kind)
+        if isinstance(section, dict) and (section.get("port") or 0) > 0:
+            direction = (section.get("dir") or "sendrecv").lower()
+            if direction not in ("inactive", "recvonly"):
+                return True
+    return False
 
 
 def _cancel_call_media_watchdog() -> None:
     global _call_media_task
     task, _call_media_task = _call_media_task, None
-    if task is not None and not task.done():
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    # Never cancel ourselves when the watchdog itself is running do_hangup(),
+    # otherwise the next suspending await (media.stop_media / BYE) raises
+    # CancelledError and leaves dialog teardown incomplete.
+    if task is not None and task is not current and not task.done():
         task.cancel()
 
 
@@ -2305,24 +2398,38 @@ def _start_call_media_watchdog(cid: str) -> None:
 
 async def _watch_call_media(cid: str) -> None:
     """Close an active call if panel RTP starts flowing and then stops dead for
-    CALL_MEDIA_GAP_S, preventing a lost BYE from leaving HA stuck in_call=True
-    (and rejecting follow-up rings with 486 Busy Here) for up to 5 minutes."""
-    last, quiet = _rx_packets(), 0.0
+    CALL_MEDIA_GAP_S (preventing a lost BYE from leaving HA stuck in_call=True),
+    or if a confirmed cloud call with negotiated receive media never receives a
+    single RTP packet within CALL_FIRST_MEDIA_TIMEOUT_S."""
+    last, quiet, no_media = _rx_packets(), 0.0, 0.0
     try:
         while in_call and call_state.get("call_id") == cid:
             await asyncio.sleep(CALL_MEDIA_POLL_S)
             if not in_call or call_state.get("call_id") != cid:
                 return
             n = _rx_packets()
-            quiet = quiet + CALL_MEDIA_POLL_S if n == last and n > 0 else 0.0
+            if n == 0:
+                quiet = 0.0
+                if not R.USE_LOCAL_UDP and _has_negotiated_rx_media(call_state.get("remote_sdp")):
+                    no_media += CALL_MEDIA_POLL_S
+                    if no_media >= CALL_FIRST_MEDIA_TIMEOUT_S and in_call and call_state.get("call_id") == cid:
+                        _LOGGER.warning(
+                            "No call media received within %.0f s (cid=%s): closing dead cloud call",
+                            no_media, cid[:24],
+                        )
+                        await do_hangup()
+                        return
+            else:
+                no_media = 0.0
+                quiet = quiet + CALL_MEDIA_POLL_S if n == last else 0.0
+                if quiet >= CALL_MEDIA_GAP_S and in_call and call_state.get("call_id") == cid:
+                    _LOGGER.warning(
+                        "Call media stopped for %.0f s (cid=%s): closing dead call",
+                        quiet, cid[:24],
+                    )
+                    await do_hangup()
+                    return
             last = n
-            if quiet >= CALL_MEDIA_GAP_S and in_call and call_state.get("call_id") == cid:
-                _LOGGER.warning(
-                    "Call media stopped for %.0f s (cid=%s): closing dead call",
-                    quiet, cid[:24],
-                )
-                await do_hangup()
-                return
     except asyncio.CancelledError:
         pass
 

@@ -2023,3 +2023,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._touch()
         except Exception as e:
             _LOGGER.error("Keepalive error: %s", e)
+            self.stats["register_failures"] += 1
+            if not self.call_active and not sip.registered and not sip.reconnecting():
+                # Registration raised after losing connection (e.g. cloud TLS
+                # write timeout): trigger coalesced recovery immediately instead
+                # of waiting a full keepalive interval.
+                sip._reconnect_started()

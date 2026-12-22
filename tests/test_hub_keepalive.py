@@ -410,3 +410,25 @@ def test_without_a_registration_the_loop_retries_every_120_s(hub, chiamate, monk
     hub._running = True
     asyncio.run(hub._keepalive_loop())
     assert ticks == [120, 240]
+
+
+def test_keepalive_exception_after_connection_loss_schedules_immediate_recovery(hub, monkeypatch):
+    """If do_register raises after clearing registration (e.g. TLS write
+    timeout), _keepalive_tick records the failure and kicks off coalesced
+    recovery immediately instead of waiting a full 120 s keepalive tick."""
+    started = []
+
+    async def _timeout():
+        monkeypatch.setattr(sip, "registered", False, raising=False)
+        raise TimeoutError("tls write stalled")
+
+    monkeypatch.setattr(sip, "registered", True, raising=False)
+    monkeypatch.setattr(sip, "do_register", _timeout)
+    monkeypatch.setattr(sip, "reconnecting", lambda: False)
+    monkeypatch.setattr(sip, "_reconnect_started", lambda: started.append(True))
+    before = hub.stats["register_failures"]
+
+    asyncio.run(hub._keepalive_tick())
+
+    assert hub.stats["register_failures"] == before + 1
+    assert started == [True]

@@ -968,3 +968,163 @@ def test_cloud_outgoing_invite_and_message_preauthenticate_only_on_cloud(rete, m
     assert ok is True
     udp_msgs = [m for m in inviati if m.startswith("MESSAGE ")]
     assert len(udp_msgs) == 1 and "Proxy-Authorization:" not in udp_msgs[0]
+
+
+def test_watchdog_does_not_cancel_its_own_do_hangup_and_clears_dialog_state(rete, monkeypatch):
+    """When _watch_call_media runs inside _call_media_task and calls the REAL
+    do_hangup(), _cancel_call_media_watchdog() must not self-cancel the running
+    task before media.stop_media() and BYE complete. Also verifies do_hangup()
+    clears call_state in finally even if cancelled mid-BYE."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "CALL_MEDIA_POLL_S", 0.01)
+    monkeypatch.setattr(sip, "CALL_MEDIA_GAP_S", 0.02)
+    monkeypatch.setattr(sip, "_rx_packets", lambda: 10)
+    media_stopped = []
+
+    async def slow_stop_media():
+        await asyncio.sleep(0.02)
+        media_stopped.append(True)
+
+    monkeypatch.setattr(sip.media, "stop_media", slow_stop_media)
+    on_send["BYE"] = lambda m: [_risposta(m, 200, "OK")]
+
+    async def scenario():
+        sip._set_in_call(True)
+        sip.call_state.update(
+            call_id="cid-self-hangup",
+            from_tag="ft1",
+            to_tag="tt1",
+            original_target="sip:55001@127.0.0.1",
+            remote_contact="sip:60002@127.0.0.1:6095",
+        )
+        sip._start_call_media_watchdog("cid-self-hangup")
+        task = sip._call_media_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=1.0)
+        assert media_stopped == [True]
+        assert any(m.startswith("BYE ") and "cid-self-hangup" in m for m in inviati)
+        assert sip.call_state["call_id"] is None and not sip.in_call
+
+        # Also verify cancellation mid-BYE still cleans up call_state if owned.
+        async def cancel_bye(*_a, **_kw):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(sip, "_send_authenticated_bye", cancel_bye)
+        sip._set_in_call(True)
+        sip.call_state.update(call_id="cid-cancel-bye", original_target="sip:55001@127.0.0.1")
+        with pytest.raises(asyncio.CancelledError):
+            await sip.do_hangup()
+        assert sip.call_state["call_id"] is None
+
+    asyncio.run(scenario())
+
+
+def test_cloud_first_media_timeout_closes_silent_call_but_local_udp_does_not(monkeypatch):
+    """A confirmed cloud call with negotiated RX media that never receives its
+    first RTP packet closes at CALL_FIRST_MEDIA_TIMEOUT_S; local UDP and
+    inactive/recvonly remote SDP are untouched."""
+    monkeypatch.setattr(sip, "CALL_MEDIA_POLL_S", 0.01)
+    monkeypatch.setattr(sip, "CALL_FIRST_MEDIA_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(sip, "_rx_packets", lambda: 0)
+    hung_up = []
+
+    async def fake_hangup():
+        hung_up.append(True)
+        sip._set_in_call(False)
+
+    monkeypatch.setattr(sip, "do_hangup", fake_hangup)
+
+    assert sip._has_negotiated_rx_media(None) is False
+    assert sip._has_negotiated_rx_media({"audio": {"port": 4000, "dir": "inactive"}}) is False
+    assert sip._has_negotiated_rx_media({"audio": {"port": 4000, "dir": "recvonly"}}) is False
+    assert sip._has_negotiated_rx_media({"video": {"port": 5000, "dir": "sendonly"}}) is True
+
+    async def run_case(use_udp: bool, sdp: dict):
+        hung_up.clear()
+        monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", use_udp)
+        sip._set_in_call(True)
+        sip.call_state["call_id"] = "cid-first-media"
+        sip.call_state["remote_sdp"] = sdp
+        task = asyncio.create_task(sip._watch_call_media("cid-first-media"))
+        await asyncio.sleep(0.08)
+        if not task.done():
+            task.cancel()
+        await task
+        return list(hung_up)
+
+    rx_sdp = {"audio": {"port": 4000, "dir": "sendrecv"}}
+    assert asyncio.run(run_case(use_udp=True, sdp=rx_sdp)) == []
+    assert asyncio.run(run_case(use_udp=False, sdp={"audio": {"port": 4000, "dir": "inactive"}})) == []
+    assert asyncio.run(run_case(use_udp=False, sdp=rx_sdp)) == [True]
+
+
+def test_cloud_tls_send_enforces_write_deadline_and_recovers_only_failed_writer(monkeypatch):
+    """A wedged cloud TLS drain or lock wait must time out within
+    TLS_WRITE_TIMEOUT_S, close only the failed writer instance, wake pending
+    response queues, and schedule coalesced reconnect without hanging."""
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(sip, "TLS_WRITE_TIMEOUT_S", 0.05)
+
+    class StalledWriter:
+        def __init__(self):
+            self.closed = False
+            self.written = []
+
+        def write(self, data):
+            self.written.append(data)
+
+        async def drain(self):
+            await asyncio.sleep(5.0)
+
+        def close(self):
+            self.closed = True
+
+    reconnects = []
+
+    def fake_reconnect_started():
+        reconnects.append(True)
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(sip, "_reconnect_started", fake_reconnect_started)
+
+    async def scenario():
+        monkeypatch.setattr(sip, "lock", asyncio.Lock())
+        w1 = StalledWriter()
+        monkeypatch.setattr(sip, "writer", w1)
+        sip._set_registered(True)
+        q = asyncio.Queue()
+        sip.pending_responses["cid-wait"] = q
+
+        with pytest.raises(TimeoutError):
+            await sip.send("OPTIONS sip:x SIP/2.0\r\n\r\n")
+
+        assert w1.closed is True
+        assert sip.registered is False
+        assert reconnects == [True]
+        assert q.get_nowait() is sip._CANCEL
+        sip.pending_responses.pop("cid-wait", None)
+
+        # _send_request transaction timeout caps the TLS write deadline cleanly.
+        w_tx = StalledWriter()
+        monkeypatch.setattr(sip, "writer", w_tx)
+        monkeypatch.setattr(sip, "TLS_WRITE_TIMEOUT_S", 5.0)
+        with pytest.raises(TimeoutError):
+            await sip._send_request(
+                "OPTIONS sip:x SIP/2.0\r\nCall-ID: cid-tx\r\nCSeq: 1 OPTIONS\r\n\r\n",
+                "cid-tx",
+                timeout=0.05,
+            )
+        assert w_tx.closed is True
+
+        # Stale writer failure must NOT close a newer writer already installed.
+        w2 = StalledWriter()
+        monkeypatch.setattr(sip, "writer", w2)
+        sip._fail_tls_writer(w1)
+        assert w2.closed is False
+
+        # Missing writer raises ConnectionError cleanly.
+        monkeypatch.setattr(sip, "writer", None)
+        with pytest.raises(ConnectionError):
+            await sip.send("OPTIONS sip:x SIP/2.0\r\n\r\n")
+
+    asyncio.run(scenario())

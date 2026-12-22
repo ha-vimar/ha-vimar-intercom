@@ -398,6 +398,9 @@ def _resolve_sip_targets(proxy: str, default_port: int) -> list[tuple[str, int]]
     return targets
 
 
+# Cloud TLS: how long sent data may stay unacknowledged before the kernel gives
+# the connection up. Longer than an ordinary WAN or Wi-Fi hiccup.
+TLS_USER_TIMEOUT_MS = 15_000
 # When the current cloud TLS connection was opened (time.monotonic()), None when
 # there is none or _reconnect() has already taken it into account.
 _tls_connected_at: float | None = None
@@ -494,6 +497,15 @@ async def connect():
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # A connection that died without a FIN or RST (router reboot, NAT
+            # entry gone) still accepts writes: the kernel queues them and
+            # retransmits for ~15 minutes, so the CRLF keepalive "succeeded" and
+            # only the next REGISTER timeout, up to two minutes later, noticed.
+            # Now the kernel fails the socket when data stays unacknowledged
+            # this long, and the reader reconnects. Linux only (hasattr).
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, TLS_USER_TIMEOUT_MS)
         # Keep the existing lock across reconnects so tasks currently inside
         # `async with lock:` still serialize with newly arriving sends.
         if lock is None:

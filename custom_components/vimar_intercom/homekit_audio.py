@@ -73,6 +73,8 @@ PRE_ANSWER_MAX_FRAMES = 12
 PRE_ANSWER_TX_MAX = PRE_ANSWER_MAX_FRAMES * 160   # 1920 B (240 ms of 8 kHz μ-law)
 PRE_ANSWER_DRAIN_WINDOW_S = 2.0
 PRE_ANSWER_SHRINK_EVERY = 10  # step down 160 B every 10 frames (200 ms) past drain window
+# A Talk backlog standing this long is not jitter (see _drain_standing_backlog).
+TALK_BACKLOG_S = 0.5
 # ffmpeg binds the ports of an SDP input on every address unless told
 # otherwise (the RTCP port did, on ffmpeg 8.1). Our inputs only ever come
 # from this host.
@@ -243,6 +245,11 @@ class AudioBridge:
       packet to a second ffmpeg that decodes to 8 kHz PCM. The PCM goes to the
       outdoor station through ``on_pcm`` (that is, ``media.send_audio``).
     """
+
+    # Since when the Talk queue has stood above one packet, and whether it is
+    # being drained (see _drain_standing_backlog).
+    _backlog_since: float | None = None
+    _backlog_draining = False
 
     def __init__(self, phone_sock: socket.socket, phone_addr: tuple[str, int],
                  srtp_key_b64: str, rate_hz: int, on_pcm, on_first_voice=None) -> None:
@@ -602,6 +609,8 @@ class AudioBridge:
         self._pre_answer_cap = 0
         self._pre_answer_drain_until = 0.0
         self._pre_answer_shrink_ticks = 0
+        self._backlog_since = None
+        self._backlog_draining = False
 
     def _uses_media_send_audio(self) -> bool:
         return (
@@ -624,6 +633,37 @@ class AudioBridge:
         if isinstance(self._on_pcm, functools.partial) and self._on_pcm.func is media.send_audio:
             return max(media._TX_MAX, int(self._on_pcm.keywords.get("max_bytes") or 0))
         return media._TX_MAX
+
+    def _packet_ulaw(self) -> int:
+        """Bytes of μ-law in one of the phone's packets: 160 at 20 ms, 480 at the
+        Home Hub's 60 ms. Read back from the cap the accessory sized for that
+        packet time (media.tx_cap_for: two packets plus one 20 ms slot)."""
+        cap = self._normal_tx_cap()
+        return (cap - 160) // 2 if cap > media._TX_MAX else 160
+
+    def _drain_standing_backlog(self, frame: bytes) -> bool:
+        """True: drop this quiet frame, the Talk queue is running late.
+
+        Voice comes in and goes out at the same rate, so whatever one network
+        stall piles up in tx_buf stays there: after a single 120 ms stall the
+        voice reached the panel 60 ms late (80 ms at 60 ms packets) until Talk
+        was released. Once more than one packet has been waiting ahead of the
+        new speech for TALK_BACKLOG_S without a break, the pauses between
+        words are skipped until one packet is left. That one is not backlog: a
+        60 ms burst fills it by itself, and it absorbs the next jitter.
+        Frames of speech are never dropped here.
+        """
+        ap = media.audio_proto
+        if ap is None or not self._uses_media_send_audio() or len(ap.tx_buf) <= self._packet_ulaw():
+            self._backlog_since = None
+            self._backlog_draining = False
+            return False
+        now = time.monotonic()
+        if self._backlog_since is None:
+            self._backlog_since = now
+        if now - self._backlog_since >= TALK_BACKLOG_S:
+            self._backlog_draining = True
+        return self._backlog_draining and media.rms(frame) < HOMEKIT_VOICE_RMS
 
     def _emit_pcm_frame(self, frame: bytes, *, max_bytes: int | None = None) -> None:
         if max_bytes is not None:
@@ -668,6 +708,8 @@ class AudioBridge:
         self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
         self._pre_answer_drain_until = time.monotonic() + PRE_ANSWER_DRAIN_WINDOW_S
         self._pre_answer_shrink_ticks = 0
+        self._backlog_since = None    # this burst has its own drain (_forward_live_pcm)
+        self._backlog_draining = False
         return len(frames)
 
     def _forward_live_pcm(self, frame: bytes, *, burst_remaining_ulaw: int = 0) -> None:
@@ -676,7 +718,8 @@ class AudioBridge:
         multi-frame 60 ms HomeHub bursts)."""
         cap = getattr(self, "_pre_answer_cap", 0)
         if cap <= 0:
-            self._emit_pcm_frame(frame)
+            if not self._drain_standing_backlog(frame):
+                self._emit_pcm_frame(frame)
             return
         normal_cap = self._normal_tx_cap()
         ap = media.audio_proto

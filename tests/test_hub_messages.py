@@ -306,6 +306,14 @@ def test_a_timeout_that_int_cannot_read_is_ignored(plain_hub):
     assert plain_hub.stats["apt_gid"] == "g1"
 
 
+def test_a_timeout_no_clock_can_wait_is_ignored(plain_hub):
+    # int() reads 400 digits, asyncio.sleep() raises OverflowError on them:
+    # the away message never played.
+    plain_hub._apply_apt_params({"vm_timeout": "9" * 400, "vm_timeout_values": [5, int("9" * 400)]})
+    assert "vm_timeout" not in plain_hub.stats
+    assert plain_hub.stats["vm_timeout_values"] == [5]
+
+
 def test_apt_params_changed_ignores_what_it_cannot_read(plain_hub):
     plain_hub._handle_incoming_message("APT_PARAMS_CHANGED;not json")
     plain_hub._handle_incoming_message('APT_PARAMS_CHANGED;["vm_timeout", 30]')

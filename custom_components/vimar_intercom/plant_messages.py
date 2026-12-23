@@ -217,16 +217,13 @@ class PlantMessages:
         st = self.stats
 
         def _seconds(v) -> int | None:
-            # isdecimal, not isdigit: "²" is a digit int() refuses. int() also
-            # refuses more than 4300 digits; either ValueError dropped the rest
-            # of the reply.
+            # isdecimal, not isdigit: "²" is a digit int() refuses. At most 10
+            # digits: int() refuses thousands of them (the ValueError dropped the
+            # rest of the reply), asyncio.sleep() overflows on hundreds.
             text = str(v).strip()
-            if not isinstance(v, int | str) or not text.isdecimal():
+            if not isinstance(v, int | str) or not text.isdecimal() or len(text) > 10:
                 return None
-            try:
-                return int(text)
-            except ValueError:
-                return None
+            return int(text)
 
         if "vm_timeout_values" in pairs:
             vals = pairs["vm_timeout_values"]

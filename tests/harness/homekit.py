@@ -14,6 +14,7 @@ class FakeVideo:
 
     def __init__(self, *_a):
         self.stopped = 0
+        self.switches: list = []
         FakeVideo.instances.append(self)
 
     async def open(self):
@@ -21,6 +22,11 @@ class FakeVideo:
 
     def begin(self, *_a):
         pass
+
+    def switch_source(self, backlog, prefix=None):
+        self.switches.append((list(backlog), list(prefix or [])))
+        for pkt in list(prefix or []) + list(backlog):
+            self.on_live(pkt)
 
     def on_live(self, *_a):
         pass
@@ -38,9 +44,15 @@ class FakeBridge:
 
     def __init__(self, *_a, on_first_voice=None):
         self.stopped = 0
+        self.muted = False
         self.on_first_voice = on_first_voice
         self.on_first_audio = None
         FakeBridge.instances.append(self)
+
+    def mute(self):
+        self.muted = True
+        self.on_first_voice = None
+        self.on_first_audio = None
 
     async def start(self):
         pass
@@ -122,7 +134,11 @@ class FakeTap:
     def attach(self):
         self.attached = True
 
+    def detach(self):
+        self.attached = False
+
     def close(self):
+        self.detach()
         self.closed = True
 
 
@@ -130,13 +146,27 @@ class FakeTranscoder:
     instances: list = []
     gate: asyncio.Event | None = None
 
-    def __init__(self, *_a, max_bitrate=300, max_width=640, max_height=480, max_fps=15):
+    def __init__(
+        self,
+        *_a,
+        max_bitrate=300,
+        max_width=640,
+        max_height=480,
+        max_fps=15,
+        fixed_canvas=False,
+        snapshots=True,
+    ):
         self.video_proto = None
         self.stopped = False
         self.max_bitrate = max_bitrate
         self.max_width = max_width
         self.max_height = max_height
         self.max_fps = max_fps
+        self.fixed_canvas = fixed_canvas
+        self.snapshots = snapshots
+        self.last_jpeg = None
+        self.on_exit = None
+        self.on_keyframe = None
         self.sinks: list = []
         self.gop = type("G", (), {"has_keyframe": True, "packets": []})()
         FakeTranscoder.instances.append(self)

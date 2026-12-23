@@ -127,7 +127,8 @@ the bridge rescales the timestamps.
 Phone to street. The phone's voice arrives on the same socket (symmetric RTP). The bridge decrypts it
 with the key the phone provided, restamps it at 48 kHz and hands it to a second ffmpeg that decodes it
 to 8 kHz PCM. The PCM goes to the panel through `media.send_audio`, the same path as the intercom
-card's microphone, paced at one 20 ms frame per tick, with the TX queue cap scaled for the negotiated
+card's microphone, paced at one 20 ms frame per tick (two people pressing Talk together have a queue
+each, and the pacer mixes them), with the TX queue cap scaled for the negotiated
 packet time (80 ms for 20 ms LAN views, 140 ms for 60 ms Home Hub remote views so 60 ms bursts do not
 clip opening syllables). This second ffmpeg starts with the first voice packet and stays warm across
 long pauses between Talk presses via a 20 ms Opus silence keepalive every 5 s (ffmpeg's RTP input

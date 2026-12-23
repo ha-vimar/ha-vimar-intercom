@@ -3306,7 +3306,8 @@ def test_standby_is_video_only_preserves_primary_snapshot_and_answer_flushes_pre
     monkeypatch.setattr(hk, "SNAPSHOT_WAIT", 3.0)
     grabber = [None]
     monkeypatch.setattr(hk.hkm, "last_frame", lambda: grabber[0])
-    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
+    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=media._NOBODY)
     monkeypatch.setattr(media, "audio_proto", ap)
     a._hub.in_call = False
     a._hub.video_active = True
@@ -3628,7 +3629,8 @@ def test_combined_sip_offerless_180_answer_ack_flushes_real_talk_bridge_and_upgr
     video_ready = [False]
     monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video_ready[0])
     monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: video_ready[0])
-    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
+    ap = SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=media._NOBODY)
     monkeypatch.setattr(media, "audio_proto", ap)
 
     send_entered = asyncio.Event()

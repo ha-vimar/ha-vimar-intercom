@@ -205,6 +205,9 @@ def _from_the_call(proto, addr) -> bool:
     return False
 
 
+_NOBODY = object()  # no one has spoken yet: the talk queue is free
+
+
 class RTPAudioProtocol(asyncio.DatagramProtocol):
     """Audio: receive (S)RTP PCMU → [decrypt] → decode → buffer. Send as (S)RTP.
 
@@ -236,7 +239,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         self.srtp_rx: SRTPContext | None = None
         self.srtp_tx: SRTPContext | None = None
         # Voce in uscita: μ-law in attesa del pacer (_tx_loop, 160 B ogni 20 ms).
+        # One speaker at a time in tx_buf; whoever speaks over them waits in
+        # tx_over, one queue each, and the pacer mixes them (see send_audio).
         self.tx_buf = bytearray()
+        self.tx_owner: object = _NOBODY
+        self.tx_over: dict[object, bytearray] = {}
         self.tx_enabled = False   # False durante l'anteprima dello squillo
         self.tx_count = 0
         # Forward decrypted RTP to the AV ffmpeg, only while it's running.
@@ -1363,7 +1370,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         if fmts is not None and "0" not in fmts:
             _LOGGER.warning("La targa non ha accettato PCMU (m=audio %s): la voce non passerà",
                             " ".join(fmts))
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.tx_count = 0
         # La targa dice sendonly/inactive: non vuole ricevere la nostra voce.
         # Kept separately from `early` so enable_tx() on answer preserves it.
@@ -1382,7 +1389,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto.remote_addr = None
         audio_proto.tx_enabled = False
         audio_proto._tx_allowed = False
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.pkt_count = 0
         audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
@@ -1557,7 +1564,7 @@ async def stop_media():
                      video_proto._srtp_fail if video_proto else 0)
     if audio_proto:
         audio_proto.tx_enabled = False
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.remote_addr = None
         audio_proto.pkt_count = 0
         audio_proto.last_rx_at = None
@@ -1636,15 +1643,70 @@ def tx_cap_for(packet_time_ms: int) -> int:
     return max(_TX_MAX, ptime_bytes * 2 + 160)
 
 
-def send_audio(pcm_data: bytes, *, max_bytes: int | None = None):
+def _voice_queue(ap, source: object) -> bytearray:
+    """The queue `source` speaks into.
+
+    tx_buf belongs to whoever has voice waiting in it. A second speaker gets a
+    queue of their own until it runs empty. Both used to share tx_buf: two
+    people pressing Talk together filled it at twice the speed it drains, and
+    half of what they said was dropped.
+    """
+    if ap.tx_over:
+        own = ap.tx_over.get(source)
+        if own is not None:
+            return own
+    if ap.tx_owner is source or not ap.tx_buf or ap.tx_owner is _NOBODY:
+        ap.tx_owner = source
+        return ap.tx_buf
+    return ap.tx_over.setdefault(source, bytearray())
+
+
+def voice_queued(ap, source: object = None) -> int:
+    """Bytes of μ-law `source` has waiting, whoever else is speaking."""
+    if ap.tx_over and source in ap.tx_over:
+        return len(ap.tx_over[source])
+    return len(ap.tx_buf) if ap.tx_owner is source or ap.tx_owner is _NOBODY else 0
+
+
+def _drop_voice(ap) -> None:
+    """Forget everything waiting: another call, or none."""
+    ap.tx_buf.clear()
+    ap.tx_over.clear()
+    ap.tx_owner = _NOBODY
+
+
+def _mix_voices(ap, frame: bytes | None) -> bytes | None:
+    """The next 20 ms of whoever speaks over `frame`, added to it."""
+    frames = [frame] if frame else []
+    for source, buf in list(ap.tx_over.items()):
+        if len(buf) >= 160:
+            frames.append(bytes(buf[:160]))
+            del buf[:160]
+        if not buf:
+            del ap.tx_over[source]
+    if len(frames) < 2:
+        return frames[0] if frames else None
+    voices = []
+    for data in frames:
+        voice = array.array("h")
+        voice.frombytes(ulaw_decode(data))
+        voices.append(voice)
+    mixed = array.array("h", (max(-32768, min(32767, sum(s))) for s in zip(*voices, strict=True)))
+    return ulaw_encode(mixed.tobytes())
+
+
+def send_audio(pcm_data: bytes, *, max_bytes: int | None = None, source: object = None):
     """PCM16LE 8 kHz (microfono della card, HomeKit Talk, messaggio di assenza)
     → coda del pacer.
 
     Fino alla 1.0.9 ogni blocco del browser diventava un pacchetto: 341-371
-    campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo."""
+    campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo.
+
+    `source` tells speakers apart (each HomeKit view passes itself): voices
+    that overlap are mixed instead of competing for the same 80 ms."""
     if audio_proto and audio_proto.remote_addr:
         _note_tx_level(pcm_data)
-        buf = audio_proto.tx_buf
+        buf = _voice_queue(audio_proto, source)
         buf += ulaw_encode(pcm_data)
         cap = max(_TX_MAX, max_bytes or 0)
         if trace.ON and len(buf) > cap:
@@ -1702,6 +1764,11 @@ async def _tx_loop():
             if len(ap.tx_buf) >= 160:
                 frame = bytes(ap.tx_buf[:160])
                 del ap.tx_buf[:160]
+            else:
+                frame = None
+            if ap.tx_over:
+                frame = _mix_voices(ap, frame)
+            if frame is not None:
                 if trace.ON:
                     trace.once("rtp", "first_voice_to_panel", _trace_ref)
                     trace.level("rtp", "voice_sent", ulaw_decode(frame), _trace_ref)

@@ -665,7 +665,8 @@ class AudioBridge:
         Frames of speech are never dropped here.
         """
         ap = media.audio_proto
-        if ap is None or not self._uses_media_send_audio() or len(ap.tx_buf) <= self._packet_ulaw():
+        if (ap is None or not self._uses_media_send_audio()
+                or media.voice_queued(ap, self) <= self._packet_ulaw()):
             self._backlog_since = None
             self._backlog_draining = False
             return False
@@ -677,14 +678,9 @@ class AudioBridge:
         return self._backlog_draining and media.rms(frame) < HOMEKIT_VOICE_RMS
 
     def _emit_pcm_frame(self, frame: bytes, *, max_bytes: int | None = None) -> None:
-        if max_bytes is not None:
-            if self._on_pcm is media.send_audio:
-                media.send_audio(frame, max_bytes=max_bytes)
-            elif isinstance(self._on_pcm, functools.partial) and self._on_pcm.func is media.send_audio:
-                cap = max(max_bytes, int(self._on_pcm.keywords.get("max_bytes") or 0))
-                media.send_audio(frame, max_bytes=cap)
-            else:
-                self._on_pcm(frame)
+        if self._uses_media_send_audio():
+            # source: two views speaking at once are mixed, not queued together.
+            media.send_audio(frame, max_bytes=max(max_bytes or 0, self._normal_tx_cap()), source=self)
         else:
             self._on_pcm(frame)
         self.stats["pcm_frames"] += 1
@@ -715,7 +711,7 @@ class AudioBridge:
         for frame in frames:
             self._emit_pcm_frame(frame, max_bytes=PRE_ANSWER_TX_MAX)
         ap = media.audio_proto
-        queued = len(ap.tx_buf) if ap is not None else len(frames) * 160
+        queued = media.voice_queued(ap, self) if ap is not None else len(frames) * 160
         # Even when 120 ms fits the Home Hub's 140 ms cap, the next
         # 60 ms burst can arrive before the first pacer tick.
         self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
@@ -744,7 +740,7 @@ class AudioBridge:
             self._pre_answer_drain_until = 0.0
             self._emit_pcm_frame(frame)
             return
-        queued = len(ap.tx_buf)
+        queued = media.voice_queued(ap, self)
         # Restore the normal cap only when POST-ENQUEUE occupancy for the
         # entire current decoded burst fits within normal_cap, so neither a
         # 20 ms LAN frame at 640 B nor a 60 ms HomeHub burst at 960 B clips.

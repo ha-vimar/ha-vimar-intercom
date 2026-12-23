@@ -199,7 +199,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # When the last dialog on the line ended (local UDP: the panel needs a
         # few seconds before it answers the next INVITE, see LOCAL_UDP_SETTLE).
         self._dialog_ended_at = -1e9
-        self._viewers_left_at = -1e9  # monotonic: l'ultimo spettatore di /av se n'è andato
+        self._viewers_left_at = -1e9  # monotonic: last viewer gone, or one gone after the call ended
         self._was_busy = False      # in_call or calling, all'ultimo cambio di stato
         self._photo_task: asyncio.Task | None = None
         self._ring_time: str | None = None  # chiave dell'ultimo squillo nel registro
@@ -905,7 +905,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
     async def stream_closed(self):
         self._stream_viewers = max(0, self._stream_viewers - 1)
         _LOGGER.info("Stream viewer disconnected (%d remaining)", self._stream_viewers)
-        if self._stream_viewers == 0:
+        # With no call left this is the EOF of the one that ended, whoever else
+        # stays: a HomeKit view held for the second ring made /av reopening by
+        # itself look like a person, and the hub called the panel.
+        if self._stream_viewers == 0 or not self._call_in_view:
             self._viewers_left_at = time.monotonic()
 
         # Anche mentre collega (calling): chi apre la camera e la richiude prima

@@ -4126,6 +4126,7 @@ def test_transcoder_retries_bounded_per_call_across_repeated_crashes(transcoding
 # with the first call, and the phone stayed on its last picture for the whole
 # second ring.
 
+REAL_RINGING = hk.sip.ringing      # the acc fixture replaces it
 PANEL, OTHER_PANEL = "sip:55001@example.invalid", "sip:55002@example.invalid"
 
 
@@ -4224,6 +4225,50 @@ def test_a_second_press_of_the_bell_keeps_the_open_view(transcoding, acc, monkey
 
     asyncio.run(scenario())
     assert all(p.returncode is not None for p in procs)
+
+
+@pytest.mark.parametrize("transport", ["tls", "udp"])
+@pytest.mark.parametrize("gap", [0.0, 0.3])
+def test_a_held_view_does_not_let_a_reconnecting_av_call_the_panel(gap, transport, acc, monkeypatch):
+    """/av (go2rtc, a recording) reopens by itself when the ring ends. The view
+    held for the second ring still counts as a viewer, so the hub took that
+    reopening for a person and called the panel: the second ring got 486."""
+    from harness.peer import is_
+    from harness.rig import Rig, run, wait_until
+
+    a, _procs, _gate = acc
+
+    async def scenario():
+        async with Rig(monkeypatch, transport) as rig:
+            hub = a._hub = rig.hub
+            monkeypatch.setattr(hk.sip, "ringing", REAL_RINGING)
+            monkeypatch.setattr(hk.hkm, "video_ready", lambda h: h.video_active)
+            monkeypatch.setattr(hk.hkm, "video_negotiated", lambda h: h.video_active)
+            a._char_ring, a._char_ring_switch = SimpleNamespace(set_value=lambda _v: None), None
+            hub.register_ring_callback(a.ring)
+            hub.register_video_end_callback(a.on_video_ended)
+            hub.register_call_start_callback(a.on_call_started)
+            await rig.register()
+            rig.answer()
+            rig.ring("ring-a")
+            await wait_until(lambda: rig.rings == 1)
+            info = a.sessions["s1"] = session()
+            assert await a.start_stream(info, {})
+            assert await hub.stream_opened(), "/av watches the same ring"
+
+            rig.peer.request("CANCEL", "ring-a", 1, "pnl")
+            await wait_until(lambda: rig.events("ring_ended"))
+            assert info.get("held")
+            await hub.stream_closed()
+            await asyncio.sleep(gap)
+            assert not await hub.stream_opened()
+            await asyncio.sleep(0.1)
+            rig.ring("ring-b")
+            await wait_until(lambda: rig.rings == 2)
+            assert not rig.peer.got(is_("INVITE")) and not rig.peer.got(is_(code=486))
+            await a.async_close_views()
+
+    run(scenario())
 
 
 @pytest.mark.parametrize("caller", [OTHER_PANEL, None])

@@ -631,6 +631,7 @@ async def _reconnect():
     has no connection to lose: its delays are unchanged."""
     global _tls_connected_at
     _set_registered(False)
+    dropped = writer
     delays: list[float] = [2, 4, 8, 16, 32]
     if not R.USE_LOCAL_UDP:
         # Once per connection: if all the attempts fail, the next round has no
@@ -643,6 +644,11 @@ async def _reconnect():
             trace.event("sip", "reconnect", trace.NO_CALL, attempt=attempt, wait_ms=delay * 1000)
         _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
+        if not R.USE_LOCAL_UDP and registered and writer is not dropped:
+            # A door command registered again on a new connection meanwhile:
+            # closing it would lose the answer it waits for.
+            _LOGGER.info("SIP already reconnected and registered")
+            return True
         try:
             if R.USE_LOCAL_UDP:
                 # UDP: non serve riconnettersi, solo re-registrarsi

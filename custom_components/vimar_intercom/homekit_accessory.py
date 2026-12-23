@@ -92,6 +92,7 @@ from .homekit_transcode import (
     budget_video_target,
 )
 from .homekit_video import DirectVideo
+from .hub import DOOR_ERROR, DOOR_NOT_REGISTERED, DOOR_SEND_FAILED
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -106,7 +107,14 @@ HOMEKIT_PORT = 21099
 # after opening the lock goes back to "unknown", never to "secured" (iOS
 # announced the old automatic relock as "locked again").
 GATE_RELOCK_SECONDS = 5.0
-LOCK_UNSECURED, LOCK_SECURED, LOCK_UNKNOWN = 0, 1, 3
+LOCK_UNSECURED, LOCK_SECURED, LOCK_JAMMED, LOCK_UNKNOWN = 0, 1, 2, 3
+# An open that certainly did not happen shows as jammed for a few seconds, so
+# the Home app tells it apart from a success (#236). Only when the command was
+# never sent or the intercom refused it: with no answer ("timeout",
+# "unconfirmed", "queued") the gate may still open, and "busy" means another
+# command is in flight, so those stay "unknown".
+GATE_JAMMED_SECONDS = 5.0
+GATE_REFUSED = frozenset({DOOR_ERROR, DOOR_NOT_REGISTERED, DOOR_SEND_FAILED})
 
 # How long a view waits for the call (or the ring preview) to carry media.
 CALL_WAIT = 15.0
@@ -705,7 +713,8 @@ class VimarDoorbell(Camera):
 
     async def _open_gate(self) -> None:
         """Pulse the strike. Report unlocked, then unknown (never locked), and
-        reset the target so the next tap opens again."""
+        reset the target so the next tap opens again. A refused open is jammed
+        for a few seconds first (GATE_REFUSED)."""
         ok, result, code = await self._hub.async_door()
         if ok:
             _LOGGER.info("HomeKit: gate opened")
@@ -713,6 +722,9 @@ class VimarDoorbell(Camera):
             await asyncio.sleep(GATE_RELOCK_SECONDS)
         else:
             _LOGGER.error("HomeKit: opening the gate failed: %s %s", result, code)
+            if result in GATE_REFUSED:
+                self._char_lock_current.set_value(LOCK_JAMMED)
+                await asyncio.sleep(GATE_JAMMED_SECONDS)
         self._char_lock_target.set_value(LOCK_SECURED)
         self._char_lock_current.set_value(LOCK_UNKNOWN)
 

@@ -834,8 +834,10 @@ def test_incoming_183_and_200_echo_record_route_and_cloud_contact_instance(rete,
 
 
 def test_dead_call_media_watchdog_hangs_up_when_rtp_stops(monkeypatch):
-    """When an active call has received RTP and then goes completely silent for
-    CALL_MEDIA_GAP_S (lost remote BYE), _watch_call_media closes the dead call."""
+    """When an active cloud call has received RTP and then goes completely silent
+    for CALL_MEDIA_GAP_S (lost remote BYE), _watch_call_media closes the dead call.
+    On local UDP the watchdog stays disabled."""
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
     monkeypatch.setattr(sip, "CALL_MEDIA_POLL_S", 0.01)
     monkeypatch.setattr(sip, "CALL_MEDIA_GAP_S", 0.03)
     hung_up = []
@@ -864,6 +866,21 @@ def test_dead_call_media_watchdog_hangs_up_when_rtp_stops(monkeypatch):
     monkeypatch.setattr(sip, "_rx_packets", lambda: 42)
     asyncio.run(asyncio.wait_for(sip._watch_call_media("cid-dead-watch"), timeout=0.5))
     assert hung_up == [True]
+
+    # Local UDP: neither _start_call_media_watchdog nor _watch_call_media runs.
+    hung_up.clear()
+    monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", True)
+    sip._set_in_call(True)
+    sip.call_state["call_id"] = "cid-udp-watch"
+
+    async def run_udp():
+        sip._start_call_media_watchdog("cid-udp-watch")
+        assert sip._call_media_task is None
+        await sip._watch_call_media("cid-udp-watch")
+
+    asyncio.run(run_udp())
+    assert hung_up == []
+    sip._set_in_call(False)
 
 
 def test_same_panel_invite_preempts_dead_in_call_instead_of_486(rete, monkeypatch):
@@ -904,7 +921,15 @@ def test_same_panel_invite_preempts_dead_in_call_instead_of_486(rete, monkeypatc
         await sip.handle_incoming_invite(mk_inv("55002", "other-1"))
         assert any("486 Busy Here" in m and "other-1" in m for m in inviati)
 
-        # Case 3: Dead media (2.0 s), SAME panel (55001) -> preempt zombie & accept ring!
+        # Case 3: Local UDP with dead media from SAME panel still gets 486 Busy Here.
+        monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", True)
+        await sip.handle_incoming_invite(mk_inv("55001", "udp-same-1"))
+        assert any("486 Busy Here" in m and "udp-same-1" in m for m in inviati)
+        assert sip.in_call and sip.call_state["call_id"] == "live-1"
+        assert not sip.ringing()
+
+        # Case 4: Cloud with dead media (2.0 s), SAME panel (55001) -> preempt zombie & accept ring!
+        monkeypatch.setattr(sip.R, "USE_LOCAL_UDP", False)
         await sip.handle_incoming_invite(mk_inv("55001", "ring-2"))
         assert not any("486 Busy Here" in m and "ring-2" in m for m in inviati)
         assert any("180 Ringing" in m and "ring-2" in m for m in inviati)
@@ -1339,3 +1364,22 @@ def test_answer_owns_dialog_during_200_write(rete, monkeypatch, peer_ends):
         assert not sip.answering()
 
     asyncio.run(scenario())
+
+
+def test_rr_block_skips_entries_with_bare_cr_or_lf():
+    """Record-Route entries containing bare CR or LF must be skipped so a
+    malformed peer header cannot inject arbitrary SIP headers into our reply."""
+    routes = [
+        "<sip:hop1.example.invalid;lr>",
+        "<sip:bad-lf.example.invalid;lr>\nX-Injected: evil",
+        "<sip:bad-cr.example.invalid;lr>\rX-Injected: evil",
+        "<sip:hop2.example.invalid;lr>",
+    ]
+    block = sip._rr_block(routes)
+    assert block == (
+        "Record-Route: <sip:hop1.example.invalid;lr>\r\n"
+        "Record-Route: <sip:hop2.example.invalid;lr>\r\n"
+    )
+    assert "X-Injected" not in block
+    assert sip._rr_block([]) == ""
+    assert sip._rr_block(None) == ""

@@ -299,7 +299,10 @@ def _rr_block(route_set: list[str] | None) -> str:
     """
     if not route_set:
         return ""
-    return "".join(f"Record-Route: {rr}\r\n" for rr in route_set)
+    return "".join(
+        f"Record-Route: {rr}\r\n" for rr in route_set
+        if "\r" not in rr and "\n" not in rr
+    )
 
 
 def _gen(prefix="z9hG4bK"):
@@ -2266,13 +2269,15 @@ async def handle_incoming_invite(raw):
             await send(resp)
         return
 
-    if in_call and not calling and not ringing():
-        # Belt-and-suspenders recovery when a remote BYE was lost on the cloud
-        # relay: a single-bus Vimar panel cannot be talking to us AND originating
-        # a brand-new INVITE at the same time. Only preempt when the incoming
-        # caller matches the active call's panel AND RTP has already flowed and
-        # been completely dead for >= DEAD_CALL_PREEMPT_S (never trips on echoes
-        # of a live outgoing call or a second panel on a multi-entrance gateway).
+    if not R.USE_LOCAL_UDP and in_call and not calling and not ringing():
+        # Cloud-only belt-and-suspenders recovery when a remote BYE was lost on
+        # the cloud relay: a single-bus Vimar panel cannot be talking to us AND
+        # originating a brand-new INVITE at the same time. Only preempt when
+        # the incoming caller matches the active call's panel AND RTP has
+        # already flowed and been completely dead for >= DEAD_CALL_PREEMPT_S
+        # (never trips on echoes of a live outgoing call or a second panel on a
+        # multi-entrance gateway). Left off on local UDP to avoid changing LAN
+        # panel behavior without 40507 hardware testing.
         incoming_panel = media.panel_id(_angle_uri(from_hdr))
         active_panel = media.panel_id(call_state.get("original_target"))
         rx_age = media.last_rx_age()
@@ -2494,6 +2499,8 @@ def _cancel_call_media_watchdog() -> None:
 def _start_call_media_watchdog(cid: str) -> None:
     global _call_media_task
     _cancel_call_media_watchdog()
+    if R.USE_LOCAL_UDP:
+        return
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -2502,11 +2509,13 @@ def _start_call_media_watchdog(cid: str) -> None:
 
 
 async def _watch_call_media(cid: str) -> None:
-    """Close an active call if panel RTP starts flowing and then stops dead for
-    CALL_MEDIA_GAP_S (preventing a lost BYE from leaving HA stuck in_call=True),
-    or if a confirmed cloud call with negotiated receive media never receives a
-    single RTP packet within CALL_FIRST_MEDIA_TIMEOUT_S. An offerless cloud
-    INVITE also needs the ACK SDP before any media can be set up."""
+    """Cloud-only active-call media watchdog: closes a call if panel RTP starts
+    flowing and then stops dead for CALL_MEDIA_GAP_S (preventing a lost cloud
+    BYE from leaving HA stuck in_call=True), if negotiated receive media never
+    arrives within CALL_FIRST_MEDIA_TIMEOUT_S, or if an offerless incoming
+    cloud INVITE never receives its ACK SDP within CALL_FIRST_MEDIA_TIMEOUT_S."""
+    if R.USE_LOCAL_UDP:
+        return
     ack_wait = 0.0
     last, quiet, no_media = _rx_packets(), 0.0, 0.0
     try:
@@ -2514,7 +2523,7 @@ async def _watch_call_media(cid: str) -> None:
             await asyncio.sleep(CALL_MEDIA_POLL_S)
             if not in_call or call_state.get("call_id") != cid:
                 return
-            if (not R.USE_LOCAL_UDP and call_state.get("incoming")
+            if (call_state.get("incoming")
                     and call_state.get("remote_sdp") is None):
                 ack_wait += CALL_MEDIA_POLL_S
                 if ack_wait >= CALL_FIRST_MEDIA_TIMEOUT_S:
@@ -2525,7 +2534,7 @@ async def _watch_call_media(cid: str) -> None:
             n = _rx_packets()
             if n == 0:
                 quiet = 0.0
-                if not R.USE_LOCAL_UDP and _has_negotiated_rx_media(call_state.get("remote_sdp")):
+                if _has_negotiated_rx_media(call_state.get("remote_sdp")):
                     no_media += CALL_MEDIA_POLL_S
                     if no_media >= CALL_FIRST_MEDIA_TIMEOUT_S and in_call and call_state.get("call_id") == cid:
                         _LOGGER.warning(

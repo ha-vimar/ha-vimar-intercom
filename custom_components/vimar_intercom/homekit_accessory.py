@@ -476,6 +476,9 @@ class VimarDoorbell(Camera):
             detach = info.pop("video_detach", None)
             if detach:
                 detach()
+            black = self._detach_placeholder(info)    # the ring had no video yet
+            if black is not None:
+                self._retire_proc(black)
             info["tap"].pause()
             info["bridge"].clear_pre_answer()
             if trace.ON:

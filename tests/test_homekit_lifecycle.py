@@ -4342,6 +4342,30 @@ def test_a_held_view_can_still_be_closed(event, transcoding, acc, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_held_view_drops_its_black_placeholder(transcoding, acc, monkeypatch):
+    """The first ring had no video yet: its black picture and the task waiting
+    to replace it end with it, instead of running beside the second ring's."""
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        s.ring()
+        info = await s.open()
+        black = info["placeholder_proc"] = FakeProc()
+        waiting = info["video_upgrade_task"] = a._spawn(asyncio.sleep(30))
+        s.panel_hangs_up()
+        await asyncio.sleep(0.01)
+        assert info["held"] and black.returncode is not None and waiting.cancelled()
+        assert "placeholder_proc" not in info and "video_upgrade_task" not in info
+        s.ring()
+        await asyncio.sleep(0.03)
+        assert len(info["video"].switches) == 1 and info["call_gen"] == a._call_gen
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
 def test_a_view_still_opening_when_the_panel_hangs_up_is_not_held(transcoding, acc, monkeypatch):
     """Half open: there is no session to hand over."""
     a, _procs, gate = acc

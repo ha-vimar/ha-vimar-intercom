@@ -136,6 +136,10 @@ FRAME_KEEP_EVERY = 1.0
 # Minimum interval between TMMBR-triggered transcoder restarts so rapid RTCP
 # bursts from iOS / HomeHub do not thrash ffmpeg.
 RECONFIGURE_MIN_INTERVAL = 3.0
+# How long an unanswered ring keeps its spare cellular encoder running. Phones
+# opened 5-6 s into the ring. After this it starts again when a phone asks for
+# a session, 0.5-0.7 s ahead of the stream itself on 4G/5G.
+STANDBY_KEEP = 10.0
 # Bounded restart delays after an unexpected mid-call transcoder exit or failed
 # startup, so cellular/HomeHub views promoted back onto transcoded video instead
 # of staying stuck on raw ~1.5 Mbit/s panel RTP for the rest of the call.
@@ -445,6 +449,7 @@ class VimarDoorbell(Camera):
             task.cancel()
         self._standby_task = None
         self._standby_task_gen = None
+        self._cancel_standby_expiry()
         standby = getattr(self, "_standby_transcoder", None)
         if standby is None:
             return
@@ -453,6 +458,35 @@ class VimarDoorbell(Camera):
             trace.event("homekit", "standby_retired")
         hkm.remove_video_sink(standby.feed, standby.video_proto)
         self._retire(standby.stop)
+
+    _standby_expiry: asyncio.TimerHandle | None = None
+    _standby_expired_gen: int | None = None  # the ring whose standby stopped early
+
+    def _cancel_standby_expiry(self) -> None:
+        if self._standby_expiry is not None:
+            self._standby_expiry.cancel()
+            self._standby_expiry = None
+
+    def _expire_standby(self, gen: int) -> None:
+        """Nobody has opened this ring for STANDBY_KEEP: stop paying for the
+        spare encoder. The primary one goes on, it also makes the photos."""
+        self._standby_expiry = None
+        if (gen != self._call_gen or getattr(self, "_standby_transcoder", None) is None
+                or getattr(self, "_standby_wanted", False) or self._live_sessions()):
+            return
+        self._standby_expired_gen = gen
+        self._retire_standby()
+
+    def _rewarm_standby(self) -> None:
+        """A phone asks for a session late in the ring: start the spare encoder
+        again now, so it is running by the time a cellular view starts."""
+        gen = self._standby_expired_gen
+        if (gen is None or gen != self._call_gen or self._closed or self._hub.in_call
+                or not sip.ringing() or self._live_sessions()):
+            return
+        self._standby_expired_gen = None
+        self._standby_task_gen = gen
+        self._standby_task = self._spawn(self._prewarm_standby(gen))
 
     async def _prewarm_standby(self, gen: int) -> None:
         """Warm a cellular-tier (132 kbit/s, 480x360) ring encoder alongside
@@ -521,6 +555,9 @@ class VimarDoorbell(Camera):
                     prev = getattr(self, "_standby_transcoder", None)
                     self._standby_transcoder = standby
                     adopted = True
+                    self._cancel_standby_expiry()
+                    self._standby_expiry = asyncio.get_running_loop().call_later(
+                        STANDBY_KEEP, self._expire_standby, gen)
                     if prev is not None and prev is not standby:
                         hkm.remove_video_sink(prev.feed, prev.video_proto)
                         to_stop = prev
@@ -1297,6 +1334,7 @@ class VimarDoorbell(Camera):
     async def _stop_transcoder(self) -> None:
         self._cancel_transcoder_retry()
         self._standby_wanted = False
+        self._cancel_standby_expiry()
         standby_task = getattr(self, "_standby_task", None)
         self._standby_task = None
         self._standby_task_gen = None
@@ -1546,6 +1584,7 @@ class VimarDoorbell(Camera):
             # start_stream works waits for it, then closes what it opened.
             "lock": asyncio.Lock(),
         }
+        self._rewarm_standby()
         if trace.ON:
             trace.event("homekit", "setup", trace.session_ref(self.sessions[session_id], opening=True))
         _LOGGER.debug("HomeKit: session %s, phone %s v%d a%d, ours v%d a%d",

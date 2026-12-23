@@ -4118,3 +4118,69 @@ def test_transcoder_retries_bounded_per_call_across_repeated_crashes(transcoding
         await _drain_tasks(a)
 
     asyncio.run(scenario())
+
+
+# ── the spare cellular encoder of a ring nobody opens ──
+
+def _unopened_ring(a, monkeypatch, keep):
+    a._char_ring, a._char_ring_switch = SimpleNamespace(set_value=lambda _v: None), None
+    a._hub.in_call = False
+    monkeypatch.setattr(hk.sip, "ringing", lambda: True)
+    monkeypatch.setattr(hk, "STANDBY_KEEP", keep)
+    a.ring()
+
+
+def test_an_unopened_ring_stops_its_spare_encoder_early(transcoding, acc, monkeypatch):
+    """It ran to the end of every unanswered ring, 25-30 s of encoding for
+    nobody. A phone that asks for a session later gets it back in time."""
+    a, _procs, gate = acc
+
+    async def scenario():
+        _unopened_ring(a, monkeypatch, 0.03)
+        await _drain_tasks(a)
+        primary, spare = FakeTranscoder.instances
+        assert a._standby_transcoder is spare
+        await asyncio.sleep(0.05)
+        await _drain_tasks(a)
+        assert spare.stopped and a._standby_transcoder is None and spare.feed not in a.sinks
+        assert a._transcoder is primary and not primary.stopped, "the photos go on"
+
+        a._rewarm_standby()              # set_endpoints: 0.5 s before the start on 5G
+        a._rewarm_standby()              # a second phone asks too
+        await _drain_tasks(a)
+        again = a._standby_transcoder
+        assert len(FakeTranscoder.instances) == 3 and again.running
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        info = a.sessions["s1"] = session()
+        assert await a.start_stream(info, {"width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132})
+        assert a._transcoder is again and len(FakeTranscoder.instances) == 3, "no new ffmpeg to wait for"
+        await asyncio.sleep(0.05)
+        assert again.running, "in use: its timer is gone"
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
+def test_the_spare_encoder_stays_while_a_view_is_opening(transcoding, acc, monkeypatch):
+    a, _procs, _gate = acc
+
+    async def scenario():
+        _unopened_ring(a, monkeypatch, 30.0)
+        await _drain_tasks(a)
+        spare = a._standby_transcoder
+        assert a._standby_expiry is not None
+        a._expire_standby(a._call_gen - 1)             # an earlier ring's timer
+        a.sessions["s1"] = {"starting": True}
+        a._expire_standby(a._call_gen)
+        assert a._standby_transcoder is spare and spare.running
+        a._rewarm_standby()                            # nothing expired: nothing to do
+        assert not a._tasks
+        a.sessions.clear()
+        a.on_video_ended()
+        assert a._standby_expiry is None
+        await _drain_tasks(a)
+        assert spare.stopped
+
+    asyncio.run(scenario())

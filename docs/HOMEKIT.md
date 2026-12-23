@@ -147,7 +147,10 @@ and re-encodes it with a keyframe every second, honouring the tightest resolutio
 incoming rings. Mid-stream HomeKit `reconfigure_stream` calls and RTCP `TMMBR` bandwidth requests
 replace the shared encoder seamlessly (waiting for the replacement's first keyframe and replaying its
 SPS+PPS+IDR so live views switch with zero blackout, rate-limited against bursts). One encoder per
-call, shared by all views, started at the ring when early media is available. `media_handler`'s video
+call, shared by all views, started at the ring when early media is available. The ring also starts a
+spare one at 132 kbit/s for a phone away from home. If nobody opens the ring within 10 s the spare
+stops, and starts again when a phone asks for a session, about 0.5 s before the stream itself on 4G/5G:
+a late answer finds it running. `media_handler`'s video
 protocol is one per hub and serves every call, so the end of a call (or a new ring) is what retires
 the encoder: the next visitor never gets the previous one's picture, and no encoder starts once the
 call has no video.

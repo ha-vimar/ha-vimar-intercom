@@ -203,6 +203,13 @@ number to compare with the VIEW app.
   within a millisecond (RTCP BYE, streaming available again), but HomeKit gives an accessory no way to
   close the Home app's viewer. Home Assistant's cameras behave the same. A view still opening when
   the call or the ring ends is closed too, and the shared encoder of that call is stopped.
+- A visitor who presses the bell twice makes a 40517 hang up and ring again (1.6 s later, measured
+  live). A view open on a ring less than 20 s old therefore waits 3 s before it closes: last picture,
+  silence, Talk off, nothing of any call reaching it. A second ring from the same panel takes the view
+  over on the same HomeKit session, with the new call's video, sound and Talk, and is answered on open
+  or on Talk as set in the options. Another panel, another call or the end of the 3 s closes the view
+  before any of the new media is attached. A call we hang up, decline, or that another device answers
+  closes it at once, as before.
 - Away from home, the home hub decides the packet time. A hub asks for 60 ms audio packets, and a
   60 ms Opus packet does not fit in Home Assistant's default 188-byte RTP packet, so the integration
   uses 1316.

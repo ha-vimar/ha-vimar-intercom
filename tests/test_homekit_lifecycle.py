@@ -4120,6 +4120,250 @@ def test_transcoder_retries_bounded_per_call_across_repeated_crashes(transcoding
     asyncio.run(scenario())
 
 
+# ── the visitor presses the bell twice ──
+#
+# A 40517 then hangs up the call and rings anew 1.6 s later. The view closed
+# with the first call, and the phone stayed on its last picture for the whole
+# second ring.
+
+PANEL, OTHER_PANEL = "sip:55001@example.invalid", "sip:55002@example.invalid"
+
+
+class Street:
+    """An accessory with an open view, and a panel that rings and hangs up."""
+
+    def __init__(self, a, gate, monkeypatch, answer_on_open=True):
+        self.a, self.gate, self.monkeypatch = a, gate, monkeypatch
+        self.pending = {"active": False, "cid": None, "caller_uri": None}
+        self.video = False
+        self.free, self.byes, self.calls = [], [], 0
+        monkeypatch.setattr(hk.sip, "pending_incoming", self.pending)
+        monkeypatch.setattr(hk.sip, "ringing", lambda cid=None: self.pending["active"])
+        monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: self.video)
+        monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: self.video)
+        monkeypatch.setattr(FakeVideo, "send_bye", lambda v: self.byes.append(v))
+        monkeypatch.setattr(hk, "RERING_GRACE", 0.08)
+        a._char_ring, a._char_ring_switch = SimpleNamespace(set_value=lambda _v: None), None
+        a._answer_on_open, a._hub.in_call, a._hub.hanging_up = answer_on_open, False, False
+        a._hub._busy_now = False
+        a.set_streaming_available = self.free.append
+        answer = a._hub.async_answer
+
+        async def async_answer():
+            ok = await answer()
+            self.pending["active"] = False
+            a.on_call_started()
+            return ok
+
+        a._hub.async_answer = async_answer
+
+    def ring(self, caller=PANEL):
+        self.calls += 1
+        self.pending.clear()
+        self.pending.update(active=True, cid=f"call{self.calls}", caller_uri=caller,
+                            cancelled=False, cancelled_elsewhere=False)
+        self.a._hub.in_call, self.video = False, False
+        self.a.ring()
+        self.video = True
+
+    async def open(self):
+        self.gate["open"] = asyncio.Event()
+        self.gate["open"].set()
+        info = self.a.sessions["s1"] = session()
+        assert await self.a.start_stream(info, {"width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132})
+        await asyncio.sleep(0.01)
+        return info
+
+    def panel_hangs_up(self, **reason):
+        self.pending.update(active=False, **reason)
+        self.a._hub.in_call = self.video = False
+        self.a.on_video_ended()
+
+    async def gone(self, info):
+        for _ in range(100):
+            if "closed_at" in info:
+                break
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.01)
+        assert info["stopping"] and FakeBridge.instances[0].stopped and FakeVideo.instances[0].stopped
+        assert not FakeTap.instances[0].attached
+        assert self.free == [0], "the phone is told once that the slot is free"
+        assert self.a._hub._stream_viewers == 0
+
+
+def test_a_second_press_of_the_bell_keeps_the_open_view(transcoding, acc, monkeypatch):
+    a, procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        s.ring()
+        info = await s.open()
+        video, bridge, tap = info["video"], info["bridge"], info["tap"]
+        assert a._answered and tap.attached
+        first = a._transcoder
+
+        s.panel_hangs_up()
+        await asyncio.sleep(0.02)
+        assert not s.byes and not s.free and not info.get("stopping")
+        assert first.sinks == [] and not tap.attached, "cut off from the media of the call that ended"
+        assert a._session_talk_mode(info) == "discard"
+
+        s.ring()
+        await asyncio.sleep(0.05)
+        assert info["call_gen"] == a._call_gen and not info.get("held")
+        assert a._transcoder is not first and a._transcoder.sinks == [video.on_live]
+        assert len(video.switches) == 1 and tap.attached and bridge.rings == 1
+        assert a._hub.log.count("answer") == 2 and a._answered
+        await asyncio.sleep(0.1)          # past the grace: it stays open
+        assert not s.byes and not s.free and not video.stopped and not bridge.stopped
+
+        await a.stop_stream(info)
+        await asyncio.sleep(0.02)
+        assert a._hub.log[-1] == "hangup", "closing it ends the second call, as usual"
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+    assert all(p.returncode is not None for p in procs)
+
+
+@pytest.mark.parametrize("caller", [OTHER_PANEL, None])
+def test_a_ring_from_another_panel_never_reaches_the_held_view(caller, transcoding, acc, monkeypatch):
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        s.ring()
+        info = await s.open()
+        s.panel_hangs_up()
+        s.ring(caller)
+        assert info["stopping"], "closed before the new call has any media"
+        await s.gone(info)
+        assert info["call_gen"] != a._call_gen
+        assert not FakeVideo.instances[0].switches and a._hub.log.count("answer") == 1
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
+def test_without_a_second_ring_the_view_closes_after_the_grace(transcoding, acc, monkeypatch):
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        s.ring()
+        info = await s.open()
+        s.panel_hangs_up()
+        await s.gone(info)
+        assert s.byes == [FakeVideo.instances[0]]
+        s.ring()                         # the next visitor, at the same panel
+        await asyncio.sleep(0.03)
+        assert not FakeVideo.instances[0].switches and not FakeTap.instances[0].attached
+        assert a._hub.log.count("answer") == 1
+        a.on_video_ended()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("why", ["we hung up", "a long call", "an outgoing call", "answered elsewhere",
+                                 "declined here"])
+def test_any_other_end_of_a_call_closes_the_view_at_once(why, transcoding, acc, monkeypatch):
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+
+    async def scenario():
+        preview = why in ("answered elsewhere", "declined here")
+        s = Street(a, gate, monkeypatch, answer_on_open=not preview)
+        monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+        s.ring()
+        if why == "an outgoing call":
+            s.panel_hangs_up()
+            s.video = a._hub.in_call = True
+        info = await s.open()
+        if why == "a long call":
+            a._ring_at -= hk.RERING_RING_AGE + 1
+        a._hub.hanging_up = why == "we hung up"
+        s.panel_hangs_up(**({"cancelled": True, "cancelled_elsewhere": True}
+                            if why == "answered elsewhere" else {}))
+        await s.gone(info)
+
+    asyncio.run(scenario())
+
+
+def test_a_ring_only_watched_moves_on_and_talk_can_answer_it(transcoding, acc, monkeypatch):
+    """Answer on Talk: the panel cancels the first ring, nobody answers the
+    second one until someone speaks."""
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch, answer_on_open=False)
+        s.ring()
+        info = await s.open()
+        s.panel_hangs_up(cancelled=True)
+        s.ring()
+        await asyncio.sleep(0.03)
+        assert info["call_gen"] == a._call_gen and info["tap"].attached
+        assert "answer" not in a._hub.log
+        info["bridge"].on_first_voice()
+        await asyncio.sleep(0.02)
+        assert a._hub.log.count("answer") == 1 and a._answered
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("event", ["the phone closes it", "another call starts", "unload"])
+def test_a_held_view_can_still_be_closed(event, transcoding, acc, monkeypatch):
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+        s.ring()
+        info = await s.open()
+        s.panel_hangs_up()
+        assert a._held() == [info]
+        if event == "the phone closes it":
+            await a.stop_stream(info)
+        elif event == "another call starts":
+            a.on_call_started()
+            await _drain_tasks(a)
+        else:
+            await a.async_close_views()
+            assert a._held_timer is None
+        assert a._held() == [] and FakeBridge.instances[0].stopped == 1
+        s.ring()
+        await asyncio.sleep(0.02)
+        assert not FakeVideo.instances[0].switches, "gone for good"
+        a.on_video_ended()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_a_view_still_opening_when_the_panel_hangs_up_is_not_held(transcoding, acc, monkeypatch):
+    """Half open: there is no session to hand over."""
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        s.ring()
+        gate["open"] = asyncio.Event()
+        info = a.sessions["s1"] = session()
+        start = asyncio.create_task(a.start_stream(info, {}))
+        await asyncio.sleep(0.01)
+        a._ring_connected = True
+        s.panel_hangs_up()
+        assert a._held() == [] and a._held_timer is None
+        gate["open"].set()
+        await start
+        await _drain_tasks(a)
+        assert "closed_at" in info
+
+    asyncio.run(scenario())
+
+
 # ── the spare cellular encoder of a ring nobody opens ──
 
 def _unopened_ring(a, monkeypatch, keep):

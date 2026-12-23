@@ -558,6 +558,22 @@ class TestFirstVoice:
             b._note_voice(self.frame(200))
         assert fired == []
 
+    def test_talk_can_answer_the_same_visitors_second_ring(self):
+        """The view moves on to it. Talk had already fired on the first."""
+        fired = []
+        b = self.bridge(fired)
+        b._pre_answer_buf = audio.deque([b"old"])
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True]
+        b.new_ring()
+        assert not b._pre_answer_buf, "nothing said to the first call reaches the second"
+        b._note_voice(self.frame(5000))
+        assert fired == [True], "one loud frame is still not speech"
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True, True]
+
     def test_a_short_blip_followed_by_a_pause_does_not_answer(self):
         fired = []
         b = self.bridge(fired)

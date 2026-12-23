@@ -471,6 +471,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         return self._call_in_view
 
     @property
+    def hanging_up(self) -> bool:
+        """The call is ending because we hung up, not because the panel did."""
+        return self._hanging_up
+
+    @property
     def call_pending(self) -> bool:
         """Il video può ancora arrivare: chiamata attiva o in partenza (anche un
         auto-call), squillo, o l'app iOS collegata che chiamerà da sé. /av aspetta

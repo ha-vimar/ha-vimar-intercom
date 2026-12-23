@@ -534,9 +534,18 @@ class AudioTap:
         if self._filler:
             self._filler.cancel()
             self._filler = None
+        self.pause()
+
+    def pause(self) -> None:
+        """No more panel audio, but the silence goes on: the view waits for
+        the same visitor to ring again, and its ffmpeg must not time out.
+        attach() takes up the next call's audio."""
         if self._attached and media.audio_proto and self._send in media.audio_proto.rtp_sinks:
             media.audio_proto.rtp_sinks.remove(self._send)
         self._attached = False
+        # The next call has its own clock, even on the same SSRC: measured
+        # against this one, all of its audio would look late and be dropped.
+        self._offset = None
 
     def close(self) -> None:
         self.detach()

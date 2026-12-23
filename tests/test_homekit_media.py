@@ -826,3 +826,28 @@ def test_gop_with_sps_without_pps_still_prepends_cached_stap_a(monkeypatch):
     prefix, out_gop = hkm.gop_for_direct_video()
     assert out_gop == gop
     assert len(prefix) == 1 and hkm._nal_types(prefix[0]) == [7, 8]
+
+
+def test_a_second_call_is_heard_even_on_the_same_ssrc(monkeypatch):
+    """The visitor rings twice and the open view moves to the second call. Its
+    audio starts from zero on the same SSRC: against the first call's clock all
+    of it looked late, and the street stayed silent."""
+    tap = _tap(monkeypatch)
+
+    async def scenario():
+        tap.attach()
+        await _live(tap, 0, 20, ts0=48000)
+        tap.pause()
+        assert media.audio_proto.rtp_sinks == []
+        await asyncio.sleep(0.3)
+        silent = tap.filled
+        tap.attach()
+        assert media.audio_proto.rtp_sinks == [tap._send]
+        await _live(tap, 0, 20)
+        tap.close()
+        return silent
+
+    assert asyncio.run(scenario()) > 0, "the view's ffmpeg is fed while it waits"
+    assert tap.late_dropped == 0 and len(_stamps(tap, voice_only=True)) == 40
+    stamps = [ts for _at, ts in _stamps(tap)]
+    assert all(hkm._signed32(b - a) > 0 for a, b in zip(stamps, stamps[1:], strict=False)), "never back in time"

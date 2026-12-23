@@ -611,6 +611,14 @@ class AudioBridge:
         self.on_first_audio = None
         self.clear_pre_answer()
 
+    def new_ring(self) -> None:
+        """The same visitor rang again and the view moves to that ring: Talk
+        can answer it as it could the first one."""
+        self._voice_fired = False
+        self._loud_ms = self._quiet_ms = 0
+        self._last_voice_at = None
+        self.clear_pre_answer()
+
     def clear_pre_answer(self) -> None:
         """Discard any buffered pre-answer Talk speech (on close, gen change,
         or failed answer) and restore the normal TX cap."""

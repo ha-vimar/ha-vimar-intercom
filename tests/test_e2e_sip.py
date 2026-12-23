@@ -1546,3 +1546,64 @@ def test_bye_sfidato_con_407_si_autentica_e_chiude(monkeypatch):
             assert "proxy-authorization" in byes[1].hdrs
             assert check_digest(byes[1], "BYE", byes[1].h("proxy-authorization"))
     run(s())
+
+
+# ─── the visitor presses the bell twice ─────────────────────────────────────
+
+@pytest.mark.parametrize("transport", ["udp", "tls"])
+@pytest.mark.parametrize("end, again", [
+    ("the panel hangs up", True),
+    ("the panel gives up ringing", True),
+    ("we hang up", False),
+    ("answered on another device", False),
+    ("declined here", False),
+])
+def test_only_the_panel_ending_a_ring_makes_the_view_wait(monkeypatch, transport, end, again):
+    """An open HomeKit view waits for a second ring only when the panel ended the
+    first. It decides as the hub says the video is over, before call_ended and
+    the ring's outcome: whatever it reads must already be right by then."""
+    pytest.importorskip("pyhap")
+    from custom_components.vimar_intercom import homekit_accessory as hk
+
+    async def s():
+        async with Rig(monkeypatch, transport) as rig:
+            await rig.register()
+            acc = hk.VimarDoorbell.__new__(hk.VimarDoorbell)
+            acc._hub, acc._call_gen, acc._closed, acc._smooth = rig.hub, 0, False, False
+            acc._transcoder, acc.sessions, acc._tasks = None, {}, set()
+            acc._char_ring_switch, acc._char_ring = None, types.SimpleNamespace(set_value=lambda _v: None)
+            seen = []
+
+            def ended():
+                seen.append(acc._may_ring_again())
+                acc.on_video_ended()
+
+            rig.hub.register_ring_callback(acc.ring)
+            rig.hub.register_video_end_callback(ended)
+            rig.hub.register_call_start_callback(acc.on_call_started)
+            rig.ring()
+            await rig.peer.wait_for(is_(code=183))
+            await wait_until(lambda: acc._ring_panel, what="the ring")
+            if end in ("the panel hangs up", "we hang up"):
+                assert (await rig.hub.async_answer())[0]
+                ok = await rig.peer.wait_for(is_(code=200, cseq="INVITE"))
+                to_tag = ok.h("to").split("tag=")[1]
+                rig.peer.request("ACK", "ring-1", 1, "pnl", to_tag=to_tag)
+                await asyncio.sleep(0.05)
+            if end == "the panel hangs up":
+                rig.peer.request("BYE", "ring-1", 2, "pnl", to_tag=to_tag)
+            elif end == "the panel gives up ringing":
+                rig.peer.request("CANCEL", "ring-1", 1, "pnl")
+            elif end == "we hang up":
+                await rig.hub.async_hangup()
+            elif end == "declined here":
+                await sip.do_decline_incoming()
+            else:
+                send = rig.peer.send
+                rig.peer.send = lambda raw: send(raw.replace(
+                    "Max-Forwards", "Reason: SIP;cause=200\r\nMax-Forwards", 1))
+                rig.peer.request("CANCEL", "ring-1", 1, "pnl")
+                rig.peer.send = send
+            await wait_until(lambda: seen, what="the end of the video")
+            assert seen == [again]
+    run(s())

@@ -49,6 +49,12 @@ class FakeBridge:
         self.on_first_audio = None
         FakeBridge.instances.append(self)
 
+    def clear_pre_answer(self):
+        self.cleared = getattr(self, "cleared", 0) + 1
+
+    def new_ring(self):
+        self.rings = getattr(self, "rings", 0) + 1
+
     def mute(self):
         self.muted = True
         self.on_first_voice = None
@@ -134,8 +140,11 @@ class FakeTap:
     def attach(self):
         self.attached = True
 
-    def detach(self):
+    def pause(self):
         self.attached = False
+
+    def detach(self):
+        self.pause()
 
     def close(self):
         self.detach()

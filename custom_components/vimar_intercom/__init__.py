@@ -20,6 +20,7 @@ from homeassistant.helpers.storage import Store
 from . import av_passive, away_config, away_tts, runtime, webhook
 from . import log_buffer as _log_buffer
 from . import media_handler as media
+from . import perf_trace as trace
 from .const import CONF_HOMEKIT_ACCESSORY, DEFAULT_HOMEKIT_ACCESSORY, DOMAIN
 from .hub import VimarIntercomHub
 from .services import SERVICES as SERVICES
@@ -192,6 +193,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hub.register_event_callback(_on_hub_event)
 
+    trace.configure(hass.config.path(trace.TOGGLE_NAME))
     try:
         # Ultimi SPS/PPS della targa (pochi byte): .storage/vimar_intercom.<entry>.sps_pps
         await hub.async_start(Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.sps_pps"))

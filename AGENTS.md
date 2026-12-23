@@ -45,6 +45,11 @@ All in `custom_components/vimar_intercom/`.
   under a version segment, so a change to any card module reaches browsers). `services.py`: the
   `vimar_intercom.*` services. `views.py`: the HTTP views (`/api/vimar_intercom/av`,
   `audio_ws`, `debug`, `rings`).
+- `perf_trace.py`: opt-in tracing of a call, off by default. With `/config/.vimar_trace_enabled`
+  there, the hooks (`if trace.ON:` in the hot paths) write timings and quality counters to
+  `/tmp/vimar_trace.jsonl`, numbers only: no payloads, addresses or ids.
+  `tools/analyze_trace.py` turns the file into a waterfall per call and a verdict for the
+  video, for hearing the street and for being heard there.
 - `config_flow.py`: config flow (QR, manual, zeroconf `_eipvdes._tcp`) with transport probe.
   `options_flow.py`: the options flow (network, settings, HomeKit, /av key, phonebook
   fetch/import from intercom or cloud).

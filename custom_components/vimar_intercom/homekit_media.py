@@ -24,8 +24,9 @@ import time
 
 from . import frame_grabber, ring_log
 from . import media_handler as media
+from . import perf_trace as trace
 from . import runtime as R
-from .homekit_audio import _MASK32, _signed32, free_udp_port, write_sdp
+from .homekit_audio import _MASK32, _signed32, free_udp_port, port_bound, write_sdp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -303,6 +304,9 @@ class AudioTap:
     RESYNC_BEHIND_RUN = 5
     _SILENCE = b"\xff" * 160
 
+    trace_ref = trace.NO_CALL    # the view, for the trace
+    _trace_heard = False         # ffmpeg listens: from here on it gets what we send
+
     def __init__(self) -> None:
         self.port = free_udp_port()
         self.sdp_path = write_sdp(
@@ -363,6 +367,12 @@ class AudioTap:
                 self._fill_seq_end = None
         if self._last_at is None or _signed32(ts - self._last_ts) > 0:
             self._last_ts, self._last_at = ts, now
+        if trace.ON:
+            if not self._trace_heard and port_bound(self.port):
+                self._trace_heard = True
+                trace.event("audio", "encoder_listens", self.trace_ref)
+            if self._trace_heard:
+                trace.path("audio", "encode", ts, self.trace_ref)
         try:
             self._sock.sendto(header + payload, self._dest)
         except OSError:
@@ -506,6 +516,8 @@ class AudioTap:
         if media.audio_proto and not self._attached:
             media.audio_proto.rtp_sinks.append(self._send)
             self._attached = True
+            if trace.ON:
+                trace.event("audio", "tap_attached", self.trace_ref)
         if self._filler is None:
             try:
                 self._filler = asyncio.get_running_loop().create_task(self._fill())
@@ -529,6 +541,8 @@ class AudioTap:
     def close(self) -> None:
         self.detach()
         self._sock.close()
+        if trace.ON:
+            trace.event("audio", "tap_closed", self.trace_ref, filled=self.filled, late=self.late_dropped)
         # What the relay cost this view: silence put in for lost audio, late packets dropped.
         _LOGGER.debug("HomeKit audio: %d silence packets filled, %d late packets dropped",
                       self.filled, self.late_dropped)

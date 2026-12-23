@@ -15,6 +15,7 @@ import time
 from . import const as C
 from . import log_redact, model_detect, validate
 from . import media_handler as media
+from . import perf_trace as trace
 from . import plant_state as S
 from . import runtime as R
 from . import sdp as SDP
@@ -411,6 +412,9 @@ _tls_connected_at: float | None = None
 
 async def connect():
     global reader, writer, lock, _udp_sock, _udp_target, MY_IP, _tls_connected_at
+    started = time.monotonic()
+    if trace.ON:
+        trace.event("sip", "connect", trace.NO_CALL, tls=not R.USE_LOCAL_UDP)
     # In the executor: in cloud mode the UDP connect() resolves the proxy's
     # name first, a blocking DNS lookup that takes seconds when the network is
     # down (Home Assistant starting before the router), and this runs at every
@@ -461,6 +465,9 @@ async def connect():
         cert_error = None
         for verify in (True, False):
             ctx = await loop.run_in_executor(None, _create_ssl_context, verify)
+            if trace.ON:
+                trace.event("sip", "resolved", trace.NO_CALL, ms=trace.ms_since(started))
+                trace.watch_tls(ctx, started)
             if not verify:
                 _LOGGER.warning(
                     "TLS: certificato del proxy cloud non verificabile (%s). "
@@ -492,6 +499,8 @@ async def connect():
                 break
         if writer is None:
             raise ConnectionError(f"Nessun proxy SIP cloud raggiungibile: {last_err}")
+        if trace.ON:
+            trace.event("sip", "tls_connected", trace.NO_CALL, ms=trace.ms_since(started))
         # Disable Nagle on the cloud SIP TLS socket so back-to-back small SIP
         # writes (ACK + INFO, 200 OK + INFO) leave immediately without a 40 ms
         # Nagle/Delayed-ACK stall. Cloud TLS only; local UDP uses datagrams.
@@ -629,6 +638,8 @@ async def _reconnect():
         if up_since is not None and time.monotonic() - up_since >= RECONNECT_STABLE_S:
             delays[0] = RECONNECT_FAST_S
     for attempt, delay in enumerate(delays, 1):
+        if trace.ON:
+            trace.event("sip", "reconnect", trace.NO_CALL, attempt=attempt, wait_ms=delay * 1000)
         _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
         try:
@@ -645,6 +656,8 @@ async def _reconnect():
                 _LOGGER.info("SIP reconnected, re-registering...")
                 ok = await do_register()
             if ok:
+                if trace.ON:
+                    trace.event("sip", "reconnected", trace.NO_CALL, attempt=attempt)
                 return True
         except Exception as e:
             _LOGGER.error("Reconnect attempt %d failed: %s", attempt, e)
@@ -761,6 +774,7 @@ async def send(msg: str):
     first_line = msg.split("\r\n", 1)[0]
     _LOGGER.debug("[SIP >>>] %s", first_line)
     _log_full(">>>", msg)
+    started = time.monotonic() if trace.ON else 0.0
     try:
         if R.USE_LOCAL_UDP:
             loop = asyncio.get_running_loop()
@@ -771,6 +785,8 @@ async def send(msg: str):
     except Exception as e:
         _LOGGER.error("[SIP >>>] send failed: %s", e)
         raise
+    if trace.ON:
+        trace.sip_tx(msg, started or time.monotonic())
 
 
 # ─── Rilevamento modello dal SIP ────────────────────────────────────────────
@@ -855,6 +871,8 @@ async def _dispatch_message(raw: str):
     cid = _call_id(hdrs)
     _LOGGER.debug("[SIP <<<] %s", first)
     _log_full("<<<", raw)
+    if trace.ON:
+        trace.sip_rx(kind, hdrs)
     _learn_peer(hdrs, first)
 
     if isinstance(kind, int):
@@ -1502,6 +1520,8 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     ftag = _gen("")
     cid = _gen("call-")
     sdp = build_sdp()
+    if trace.ON:
+        trace.call_start(cid, incoming=False)
     call_state["call_id"] = cid
     call_state["from_tag"] = ftag
     call_state["original_target"] = target_uri
@@ -1749,6 +1769,8 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
 
                 _set_in_call(True)
                 _set_calling(False)
+                if trace.ON:
+                    trace.event("call", "connected", trace.ref_of(cid))
                 _start_call_media_watchdog(cid)
                 await broadcast("call_started", "Connesso!")
                 # Request keyframe immediately — best-effort optimization after
@@ -2310,6 +2332,8 @@ async def handle_incoming_invite(raw):
     caller_uri = _angle_uri(from_hdr)
 
     _LOGGER.info("Incoming INVITE from %s", caller_uri)
+    if trace.ON:
+        trace.call_start(cid, incoming=True)
 
     my_tag = _gen("")
 
@@ -2395,6 +2419,8 @@ async def handle_incoming_invite(raw):
     # CANCEL perso (UDP, riavvio del PBX): l'anteprima non deve restare accesa per sempre.
     pending_incoming["timer"] = asyncio.get_running_loop().call_later(
         RING_MAX_S, lambda: _spawn(_ring_timeout(cid), "Ring timeout failed"))
+    if trace.ON:
+        trace.event("call", "ring", trace.ref_of(cid))
     await broadcast("ring", f"Chiamata da: {caller_uri}")
 
 
@@ -2595,6 +2621,8 @@ async def do_answer_incoming():
     _close_ring()
     _answering_cid = p["cid"]
     _pending_ack_sdp = None
+    if trace.ON:
+        trace.event("call", "answer", trace.ref_of(p["cid"]))
     try:
         remote = None
         if p["body"]:
@@ -2715,6 +2743,8 @@ async def do_answer_incoming():
         if not in_call or call_state["call_id"] != p["cid"]:
             return False, "Chiamata terminata"
         _start_call_media_watchdog(p["cid"])
+        if trace.ON:
+            trace.event("call", "connected", trace.ref_of(p["cid"]))
         await broadcast("call_started", "Chiamata attiva!")
         # Ask for a keyframe without waiting for the INFO's answer: it is a round
         # trip through the relay (more with a 407), and the caller (a view, the

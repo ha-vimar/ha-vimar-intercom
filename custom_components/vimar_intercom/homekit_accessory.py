@@ -67,6 +67,7 @@ from pyhap.util import to_base64_str
 
 from . import homekit_media as hkm
 from . import media_handler as media
+from . import perf_trace as trace
 from . import runtime as R
 from . import sip_client as sip
 from .const import (
@@ -402,6 +403,8 @@ class VimarDoorbell(Camera):
         if self._char_ring_switch is not None:
             self._char_ring_switch.set_value(0)
         _LOGGER.info("HomeKit: ring sent to the doorbell")
+        if trace.ON:
+            trace.event("homekit", "ring_sent")
         if self._smooth:
             # Early media brings the video now: the encoder warms up while
             # whoever is at home picks up the phone.
@@ -446,6 +449,8 @@ class VimarDoorbell(Camera):
         if standby is None:
             return
         self._standby_transcoder = None
+        if trace.ON:
+            trace.event("homekit", "standby_retired")
         hkm.remove_video_sink(standby.feed, standby.video_proto)
         self._retire(standby.stop)
 
@@ -519,6 +524,8 @@ class VimarDoorbell(Camera):
                     if prev is not None and prev is not standby:
                         hkm.remove_video_sink(prev.feed, prev.video_proto)
                         to_stop = prev
+                    if trace.ON:
+                        trace.event("homekit", "standby_ready")
                     _LOGGER.debug(
                         "HomeKit: standby cellular ring transcoder ready (%dx%d@%dfps %dk)",
                         standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
@@ -1080,6 +1087,8 @@ class VimarDoorbell(Camera):
                         hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
                         self._retire(old_same_call.stop)
                         await asyncio.sleep(0)
+                    if trace.ON:
+                        trace.event("homekit", "standby_promoted")
                     _LOGGER.info(
                         "HomeKit: promoted warm standby transcoder (%dx%d@%dfps %dk)",
                         standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
@@ -1240,6 +1249,8 @@ class VimarDoorbell(Camera):
         if not self._smooth or self._closed or not hkm.video_ready(self._hub):
             return
         _LOGGER.debug("HomeKit: reconfiguring transcoder (%s)", reason)
+        if trace.ON:
+            trace.event("homekit", "reconfigure", kbps=self._effective_video_target().get("max_bitrate"))
         await self._ensure_transcoder(allow_upscale=True, exact_bounds=exact_bounds)
 
     def _on_tmmbr(self, session_info, kbps: int) -> None:
@@ -1328,6 +1339,21 @@ class VimarDoorbell(Camera):
     # ── snapshot ──
 
     async def async_get_snapshot(self, image_size) -> bytes:
+        """The picture for the Home tile and the ring notification."""
+        if not trace.ON:
+            return await self._get_snapshot(image_size)
+        ref, started = trace.live(), time.monotonic()
+        trace.event("snapshot", "request", ref)
+        frame = await self._get_snapshot(image_size)
+        tc = self._transcoder
+        source = ("idle" if frame is hkm.IDLE_IMAGE
+                  else "encoder" if tc is not None and frame is tc.last_jpeg
+                  else "grabber" if frame is hkm.last_frame()
+                  else "kept")
+        trace.event("snapshot", f"from_{source}", ref, ms=trace.ms_since(started), **trace.picture(frame))
+        return frame
+
+    async def _get_snapshot(self, image_size) -> bytes:
         """The latest frame of this call or ring, else the last one we saw.
 
         The frame grabber drops its image when the call ends; the Home tile
@@ -1520,6 +1546,8 @@ class VimarDoorbell(Camera):
             # start_stream works waits for it, then closes what it opened.
             "lock": asyncio.Lock(),
         }
+        if trace.ON:
+            trace.event("homekit", "setup", trace.session_ref(self.sessions[session_id], opening=True))
         _LOGGER.debug("HomeKit: session %s, phone %s v%d a%d, ours v%d a%d",
                       session_id, address, target_video_port, target_audio_port,
                       local_v_port, local_a_port)
@@ -1554,6 +1582,12 @@ class VimarDoorbell(Camera):
         session_info["starting"] = True
         # The view's timeline: every stage in ms from here (see _mark).
         session_info["t0"], session_info["timeline"] = time.monotonic(), {}
+        if trace.ON:
+            cfg = {k: stream_config.get(k) or 0 for k in ("width", "height", "fps")}
+            trace.event("homekit", "start", trace.session_ref(session_info, opening=True),
+                        kbps=stream_config.get("v_max_bitrate") or 0,
+                        ptime_ms=stream_config.get("a_packet_time") or 0,
+                        audio_khz=stream_config.get("a_sample_rate") or 0, **cfg)
         try:
             async with session_info["lock"]:
                 ok = await self._open_stream(session_info, stream_config)
@@ -1712,6 +1746,8 @@ class VimarDoorbell(Camera):
                 raise result
         if video_mode is None or not audio_ok or session_info.get("stopping"):
             return False
+        if trace.ON:
+            trace.event("homekit", "started", trace.session_ref(session_info))
         _LOGGER.info("HomeKit: stream started to %s (PID %d, video %s, cfg %s) in %d ms (%s)",
                      session_info["address"], session_info["proc"].pid, video_mode,
                      _format_stream_config(stream_config),
@@ -1734,6 +1770,8 @@ class VimarDoorbell(Camera):
             video = DirectVideo(session_info["v_sock"], (address, v_port),
                                 session_info["v_srtp_key"], session_info["v_ssrc"], v_pt)
             session_info["video"] = video
+            if trace.ON:
+                video.trace_ref = trace.session_ref(session_info)
             video.on_first_packet = lambda: self._on_video_first_packet(session_info)
             video.on_tmmbr = lambda kbps: self._on_tmmbr(session_info, kbps)
             await video.open()
@@ -2033,6 +2071,9 @@ class VimarDoorbell(Camera):
             )
             raise
         session_info["tap"] = tap
+        if trace.ON:
+            tap.trace_ref = trace.session_ref(session_info)
+            trace.event("audio", "tap_created", tap.trace_ref)
         if self._session_stale(session_info):
             return False
         rate = int(stream_config.get("a_sample_rate") or 16) * 1000
@@ -2054,6 +2095,8 @@ class VimarDoorbell(Camera):
             lambda: self._flush_session_pre_answer(session_info)
         )
         session_info["bridge"] = bridge
+        if trace.ON:
+            bridge.trace_ref = trace.session_ref(session_info)
         await bridge.start()
         if self._session_stale(session_info):
             return False
@@ -2238,6 +2281,10 @@ class VimarDoorbell(Camera):
             # Detach again after start_stream finishes in case any sink/bridge
             # was attached just before start_stream saw stopping=True.
             self._detach_session_media(session_info)
+            started = time.monotonic()
+            if trace.ON:
+                trace.event("homekit", "close", trace.session_ref(session_info),
+                            audio_cpu_ms=trace.cpu_ms(session_info.get("proc")))
             try:
                 # fast: these only write RTP, and our BYE to the panel comes after.
                 await stop_ffmpeg(session_info.get("proc"), fast=True)
@@ -2265,6 +2312,8 @@ class VimarDoorbell(Camera):
                 # Whatever failed above, the hub gets its viewer back, or the
                 # call it placed for this view is never hung up.
                 session_info["closed_at"] = time.monotonic()
+                if trace.ON:
+                    trace.event("homekit", "closed", trace.session_ref(session_info), ms=trace.ms_since(started))
                 if session_info.pop("viewer", False):
                     await self._hub.stream_closed()
                     await self._hang_up_if_last(expected_gen=session_info.get("call_gen"))
@@ -2414,6 +2463,8 @@ def _mark(session_info, stage: str) -> None:
     if timeline is None or stage in timeline:
         return
     timeline[stage] = ms = _elapsed_ms(session_info)
+    if trace.ON:
+        trace.event("homekit", stage.replace(" ", "_"), trace.session_ref(session_info))
     _LOGGER.debug("HomeKit: timeline %s +%d ms (session %s)", stage, ms,
                   session_info.get("id"))
 

@@ -15,8 +15,10 @@ import contextlib
 import logging
 import os
 import subprocess
+import time
 
 from . import media_handler as media
+from . import perf_trace as trace
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,6 +86,8 @@ def start(video_proto) -> None:
                     last_idr_mark_ts = rtp_ts
                 if not q.full():
                     q.put_nowait(b"\x09\xf0")
+                    if trace.ON:
+                        trace.once("grabber", "aud_flush")
         if _clip_q is not None and not _clip_q.full():
             _clip_q.put_nowait(nal)
 
@@ -313,6 +317,9 @@ async def _add_audio(path: str, pcm: bytes) -> None:
 
 async def _grab(q: asyncio.Queue) -> None:
     global last_jpeg, frames
+    tref, started = trace.current(), time.monotonic()
+    if trace.ON:
+        trace.event("grabber", "spawn", tref)
     try:
         proc = await asyncio.create_subprocess_exec(
             # JPEG solo dei fotogrammi completi (I/IDR, ~ogni 3 s): autonomi, quindi puliti
@@ -334,11 +341,15 @@ async def _grab(q: asyncio.Queue) -> None:
     except OSError as e:
         _LOGGER.warning("Foto: ffmpeg non avviabile (%s)", e)
         return
+    if trace.ON:
+        trace.event("grabber", "spawned", tref, ms=trace.ms_since(started))
 
     async def feed():
         try:
             while True:
                 nal = await q.get()
+                if trace.ON and nal[0] & 0x1F == 5:
+                    trace.once("grabber", "first_idr_fed", tref)
                 proc.stdin.write(_SC + nal)
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
@@ -369,6 +380,8 @@ async def _grab(q: asyncio.Queue) -> None:
                     last_jpeg = buf[start:end + 2]
                     frames += 1
                     n += 1
+                    if trace.ON:
+                        trace.event("grabber", "jpeg", tref, **trace.picture(last_jpeg))
                     _LOGGER.debug("Foto: JPEG di %d byte dopo %.1f s dall'avvio del grabber",
                                   len(last_jpeg), loop.time() - t0)
                 buf = buf[end + 2:]
@@ -379,6 +392,8 @@ async def _grab(q: asyncio.Queue) -> None:
         drainer.cancel()
         proc.stdin.close()
         killed = proc.returncode is None
+        if trace.ON:
+            trace.event("grabber", "stop", tref, pictures=n, cpu_ms=trace.cpu_ms(proc))
         if killed:
             proc.kill()
             await proc.wait()

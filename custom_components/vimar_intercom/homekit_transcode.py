@@ -31,6 +31,7 @@ import time
 from collections import OrderedDict
 
 from . import media_handler as media
+from . import perf_trace as trace
 from .av_stream import AvRtp
 from .homekit_audio import (
     LOOPBACK_INPUT,
@@ -367,6 +368,18 @@ class EncodedGop:
 class Transcoder:
     """ffmpeg that decodes the panel stream and re-encodes it for the phones."""
 
+    # For the trace: the call it works for, and its own name in it (a ring has
+    # two encoders). Set by start().
+    _trace_count = 0
+    _trace_ref = trace.NO_CALL
+    _trace_name = "encoder"
+    _trace_started = 0.0
+    # The newest keyframe fed, and the one the output starts from. ffmpeg skips
+    # what it cannot decode (a first keyframe without its SPS), and then all the
+    # delays read too long by that much.
+    _trace_idr: int | None = None
+    _trace_skip = 0
+
     def __init__(
         self,
         sps: bytes | None,
@@ -482,6 +495,13 @@ class Transcoder:
         what the encoder always started from.
         """
         loop = asyncio.get_running_loop()
+        if trace.ON:
+            Transcoder._trace_count += 1
+            self._trace_name = f"encoder_{Transcoder._trace_count}"
+            self._trace_ref, self._trace_started = trace.current(), time.monotonic()
+            trace.event(self._trace_name, "spawn", self._trace_ref, kbps=self.max_bitrate,
+                        width=self.max_width, height=self.max_height, fps=self.max_fps,
+                        early=defer, standby=not self.snapshots)
         self._out_tr, _ = await loop.create_datagram_endpoint(
             lambda: _Datagrams(self._from_encoder), local_addr=("127.0.0.1", 0))
         out_port = self._out_tr.get_extra_info("sockname")[1]
@@ -637,6 +657,8 @@ class Transcoder:
             await stop_ffmpeg(self._proc, fast=True)
             return False
         self._backlog_fn, self._on_ready = backlog_fn, on_ready
+        if trace.ON:
+            trace.event(self._trace_name, "ready", self._trace_ref, ms=trace.ms_since(self._trace_started))
         if defer:
             _LOGGER.debug("Transcoder ready, waiting for the call's video")
         else:
@@ -722,6 +744,8 @@ class Transcoder:
             self._clock_base_ts = self._last_live_ts
             self._clock_base_at = now
         self._ready = True
+        if trace.ON:
+            trace.event(self._trace_name, "begin", self._trace_ref, packets=len(prefix_list) + len(gop_list))
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
         _LOGGER.info(
@@ -800,6 +824,8 @@ class Transcoder:
                         buf = b""
                     break
                 self.last_jpeg = buf[start:end + 2]
+                if trace.ON:
+                    trace.once(self._trace_name, "first_jpeg", self._trace_ref, **trace.picture(self.last_jpeg))
                 buf = buf[end + 2:]
 
     def feed(self, packet: bytes) -> None:
@@ -1012,6 +1038,8 @@ class Transcoder:
             return
         if fed_ts is not None:
             self._note_fed(fed_ts)
+            if trace.ON and self._out_first_ts is None and 5 in _nal_types(packet):
+                self._trace_idr = self._fed_label
 
     def _from_encoder(self, data: bytes, addr) -> None:
         if len(data) < 12 or is_rtcp(data):
@@ -1022,11 +1050,17 @@ class Transcoder:
         elif addr != self._enc_sender:
             return
         self.stats["out"] += 1
+        if trace.ON:
+            trace.rtp(self._trace_name, "encoded", data, 90000, self._trace_ref, video=True)
         if data[1] & 0x80:                        # the last packet of an output frame
             ts = struct.unpack_from("!I", data, 4)[0]
             if self._out_first_ts is None:
                 self._out_first_ts = ts
-            fed = self._fed_at((ts - self._out_first_ts) & 0xFFFFFFFF)
+                if trace.ON and self._trace_idr in self._in_at:
+                    self._trace_skip = self._trace_idr
+                    trace.event(self._trace_name, "first_frame_fed", self._trace_ref,
+                                at=self._in_at[self._trace_idr])
+            fed = self._fed_at(((ts - self._out_first_ts) & 0xFFFFFFFF) + self._trace_skip)
             if fed is not None and len(self.frame_delays) < FRAME_DELAY_SAMPLES:
                 self.frame_delays.append(time.monotonic() - fed)
         had_keyframe = self.gop.has_keyframe
@@ -1040,6 +1074,8 @@ class Transcoder:
         # promoted direct-fallback session (which replays self.gop.packets
         # including ``data`` and then attaches via add_sink) never receives
         # ``data`` twice.
+        if trace.ON and not had_keyframe and self.gop.has_keyframe:
+            trace.once(self._trace_name, "first_keyframe", self._trace_ref)
         if not had_keyframe and self.gop.has_keyframe and self.on_keyframe is not None:
             try:
                 self.on_keyframe(self)
@@ -1074,6 +1110,7 @@ class Transcoder:
         self._sinks.clear()
         sdp = self._sdp
         self._sdp = ""
+        started, cpu = time.monotonic(), trace.cpu_ms(self._proc) if trace.ON else 0.0
         try:
             # ffmpeg first: its readers drain stdout and stderr until it is gone,
             # so it never blocks on a full pipe while it shuts down. fast: it only
@@ -1092,6 +1129,13 @@ class Transcoder:
                 except asyncio.CancelledError:
                     asyncio.get_running_loop().run_in_executor(None, _unlink, sdp)
                     raise
+        if trace.ON:
+            delays = trace.Series()
+            delays.values = [d * 1000 for d in self.frame_delays]
+            trace.event(self._trace_name, "stop", self._trace_ref, ms=trace.ms_since(started), cpu_ms=cpu,
+                        packets_in=self.stats["in"], packets_out=self.stats["out"],
+                        aud_off=self._aud_off, **delays.summary("frame_delay_ms_"))
+            trace.end(self._trace_ref, self._trace_name)
         _LOGGER.info("Transcoding stopped: %d panel packets in, %d transcoded packets out%s",
                      self.stats["in"], self.stats["out"], self.delay_summary())
 

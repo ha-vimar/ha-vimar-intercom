@@ -257,10 +257,14 @@ class TestCalls:
         assert len(trace._cids) == 32 and len(trace._invite_at) == 32 and len(trace._metrics) == 64
 
 
-def test_a_hook_that_fails_never_breaks_the_call(on, caplog):
+def test_a_hook_that_fails_never_breaks_the_call(on, monkeypatch):
+    # Counted at the logger: a log forwarder another test left in place shows
+    # caplog every line twice.
+    logged = []
+    monkeypatch.setattr(trace._LOGGER, "warning", lambda text, *args, **_kw: logged.append(text % args))
     trace.rtp("rtp", "panel_audio", b"short", 8000)
     trace.rtp("rtp", "panel_audio", b"short", 8000)
-    assert caplog.text.count("rtp failed") == 1
+    assert logged == ["Performance trace: rtp failed"]
 
 
 # ─── quality of a stream ─────────────────────────────────────────────────────

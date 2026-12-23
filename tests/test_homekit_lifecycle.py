@@ -3470,7 +3470,9 @@ def test_delayed_first_rtp_and_zero_migrated_crash_recover_cellular_transcoder(
     monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: True)
 
     async def scenario():
-        # Part 1: delayed first RTP after VIDEO_WAIT.
+        # Part 1: delayed first RTP after VIDEO_WAIT starts the replaceable
+        # black placeholder immediately and promotes to the 132k transcoder
+        # once panel video finally arrives.
         gate["open"] = asyncio.Event()
         gate["open"].set()
         info = session()
@@ -3478,15 +3480,16 @@ def test_delayed_first_rtp_and_zero_migrated_crash_recover_cellular_transcoder(
         assert await a.start_stream(info, {
             "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
         })
-        assert info.get("awaiting_tc") is True
+        assert info.get("placeholder_proc") is not None
+        assert info.get("video_upgrade_task") is not None
         assert a._transcoder is None
-        # Keep waiting while video_ready is still False (retry loop must NOT give up!).
+        # Keep waiting while video_ready is still False (upgrade watcher must NOT give up!).
         await asyncio.sleep(0.08)
         assert a._transcoder is None
+        assert info.get("placeholder_proc") is not None
 
-        # Delayed RTP finally arrives -> transcoder starts and promotes!
+        # Delayed RTP finally arrives -> placeholder retires & 132k transcoder takes over!
         video_ready[0] = True
-        FakeVideo.instances[0].on_first_packet()
         for _ in range(50):
             if a._transcoder is not None and info.get("video_tc") is a._transcoder:
                 break
@@ -3494,6 +3497,7 @@ def test_delayed_first_rtp_and_zero_migrated_crash_recover_cellular_transcoder(
         tc1 = a._transcoder
         assert tc1 is not None and tc1.max_bitrate == 132
         assert info.get("video_tc") is tc1
+        assert info.get("placeholder_proc") is None
 
         # Part 2: encoder exits with 0 attached video_tc sinks while a view has awaiting_tc=True.
         info.pop("video_tc", None)
@@ -3937,3 +3941,178 @@ def test_closing_a_view_kills_its_rtp_only_ffmpegs_at_once(acc):
 
     asyncio.run(scenario())
     assert signals == ["kill"] * 3
+
+
+def test_negotiated_video_with_no_rtp_ever_falls_back_to_black_placeholder(
+    transcoding, acc, monkeypatch,
+):
+    """When SIP SDP negotiates video (video_negotiated=True) but panel video
+    RTP never arrives within VIDEO_WAIT, the view must feed the black H.264
+    placeholder instead of leaving DirectVideo silent, and clean it up on close."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 0.02)
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: True)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: False)
+
+    async def scenario():
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        placeholder = info.get("placeholder_proc")
+        assert placeholder is not None
+        assert info.get("placeholder_tr") is not None
+        assert info.get("video_upgrade_task") is not None
+        # Video never arrives during the whole call: placeholder stays running.
+        await asyncio.sleep(0.05)
+        assert info.get("placeholder_proc") is placeholder
+        assert a._transcoder is None
+        # Closing the view tears down the placeholder cleanly.
+        await a.stop_stream(info)
+        await _drain_tasks(a)
+        assert placeholder.returncode is not None
+        assert info.get("placeholder_proc") is None
+        assert info.get("placeholder_tr") is None
+
+    asyncio.run(scenario())
+
+
+def test_opening_view_waiting_in_stream_opened_joins_arriving_ring(acc, monkeypatch):
+    """A view still waiting inside hub.stream_opened() (e.g. cloud reconnect or
+    settle) when a ring arrives must move onto the ring's generation instead of
+    being retired by ring() -> _advance_generation()."""
+    a, _procs, gate = acc
+    a._char_ring = SimpleNamespace(set_value=lambda _v: None)
+    a._char_ring_switch = None
+    a._hub.video_active = False
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: a._hub.video_active)
+    monkeypatch.setattr(hk.hkm, "video_negotiated", lambda _hub: a._hub.video_active)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        info = session()
+        a.sessions[info["id"]] = info
+        start = asyncio.create_task(a.start_stream(info, {}))
+        await asyncio.sleep(0.02)  # blocked inside hub.stream_opened()
+        assert info.get("_opening_call") is True
+        old_gen = a._call_gen
+
+        # Ring arrives while the view waits in stream_opened().
+        _ringing(monkeypatch, a)
+        monkeypatch.setitem(hk.sip.pending_incoming, "cid", "ring-while-opening")
+        a.ring()
+        assert a._call_gen == old_gen + 1
+        assert info.get("call_gen") == a._call_gen
+        assert not info.get("stopping")
+
+        # stream_opened() returns True and early ring video arrives -> view joins!
+        a._hub.video_active = True
+        gate["open"].set()
+        assert await asyncio.wait_for(start, 1.0) is True
+        assert not info.get("stopping")
+        assert info.get("call_gen") == a._call_gen
+        await a.stop_stream(info)
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_card_answer_retires_cellular_standby_without_homekit_view(transcoding, acc, monkeypatch):
+    """When a ring is answered from the HA card (no HomeKit view open or
+    opening), on_call_started() must retire the cellular standby encoder right
+    away instead of leaving it encoding until the call ends."""
+    a, _procs, gate = acc
+    _ringing(monkeypatch, a)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: True)
+
+    async def scenario():
+        a._standby_transcoder = FakeTranscoder(b"s", b"p", max_bitrate=132)
+        a._standby_transcoder.generation = a._call_gen
+        standby = a._standby_transcoder
+
+        # Answered from the HA card with no HomeKit viewer -> standby retired!
+        a._hub.in_call = True
+        a.on_call_started()
+        await _drain_tasks(a)
+        assert a._standby_transcoder is None
+        assert standby.stopped is True
+
+        # If a HomeKit view IS starting (e.g. answer_on_open), standby stays available.
+        a._standby_transcoder = FakeTranscoder(b"s", b"p", max_bitrate=132)
+        standby2 = a._standby_transcoder
+        info = session()
+        info["starting"] = True
+        a.sessions = {"s1": info}
+        a.on_call_started()
+        assert a._standby_transcoder is standby2
+        assert not standby2.stopped
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+
+
+def test_hub_register_call_start_callback_fires_and_unregisters(monkeypatch):
+    """VimarIntercomHub.register_call_start_callback invokes listeners on
+    call_started (e.g. HA card answer) and stops invoking them after unregister."""
+    from custom_components.vimar_intercom import hub as hub_mod
+
+    h = hub_mod.VimarIntercomHub()
+    fired = []
+    unreg = h.register_call_start_callback(lambda: fired.append("started"))
+    monkeypatch.setattr(h, "_start_call_timeout", lambda: None)
+    monkeypatch.setattr(h, "_start_keyframe_loop", lambda: None)
+
+    async def scenario():
+        await h._handle_broadcast("call_started", "Chiamata attiva!")
+        assert fired == ["started"]
+        unreg()
+        await h._handle_broadcast("call_started", "Chiamata attiva!")
+        assert fired == ["started"]
+
+    asyncio.run(scenario())
+
+
+def test_transcoder_retries_bounded_per_call_across_repeated_crashes(transcoding, acc, monkeypatch):
+    """An encoder that repeatedly produces a keyframe and crashes mid-call must
+    stop restarting once TRANSCODER_MAX_RETRIES_PER_CALL is exhausted, staying
+    on direct video until a new call generation resets the budget."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "TRANSCODER_RETRY_DELAYS", (0.01, 0.01))
+    monkeypatch.setattr(hk, "TRANSCODER_MAX_RETRIES_PER_CALL", 2)
+
+    async def scenario():
+        gate["open"].set()
+        info = session()
+        a.sessions = {"s1": info}
+        assert await a.start_stream(info, {"width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132})
+        initial_tc = a._transcoder
+        assert initial_tc is not None
+
+        # Crash 1 and Crash 2 both recover (using up the 2-retry call budget).
+        for _ in range(2):
+            cur = a._transcoder
+            assert cur is not None
+            a._on_transcoder_exit(cur)
+            for _ in range(50):
+                if a._transcoder is not None and info.get("video_tc") is a._transcoder:
+                    break
+                await asyncio.sleep(0.01)
+            assert a._transcoder is not None and a._transcoder is not cur
+
+        # Crash 3 exceeds the per-call limit: stays on direct video, no new transcoder.
+        count_before = len(FakeTranscoder.instances)
+        a._on_transcoder_exit(a._transcoder)
+        await asyncio.sleep(0.06)
+        assert a._transcoder is None
+        assert len(FakeTranscoder.instances) == count_before
+        assert info.get("awaiting_tc") is True
+
+        # A new call generation resets the retry budget.
+        a._advance_generation()
+        assert a._tc_retry_count == 0
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())

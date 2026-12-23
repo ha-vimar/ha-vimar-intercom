@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -202,20 +203,27 @@ def test_nals_before_the_first_sps_are_dropped_and_the_queue_is_bounded(monkeypa
     assert all(w == fg._SC + SPS for w in proc.stdin.writes)
 
 
+def _rtp_pkt(seq: int, ts: int, payload: bytes, *, marker: bool = False, ssrc: int = 0x12345678) -> bytes:
+    b1 = 96 | (0x80 if marker else 0)
+    return struct.pack("!BBHII", 0x80, b1, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc) + payload
+
+
 def test_grabber_appends_aud_after_idr_to_flush_frame_zero_snapshot(monkeypatch):
-    """Appending an H.264 Access Unit Delimiter (0x09 0xf0) right after an IDR
-    NAL forces ffmpeg's h264_parser to flush the IDR immediately (~42 ms)
-    instead of holding frame 0 until P-frame #1 arrives."""
+    """Appending an H.264 Access Unit Delimiter (0x09 0xf0) right after the
+    closing slice (RTP marker bit set) of an IDR flushes frame 0 immediately
+    (~42 ms) instead of holding it until P-frame #1 arrives."""
     proc = _Proc()
     _spawner(monkeypatch, proc)
-    proto = _proto()
+    proto = media.RTPVideoProtocol()
 
     async def run():
         fg.start(proto)
-        proto.frame_sink(SPS)
-        proto.frame_sink(PPS)
-        proto.frame_sink(IDR)
-        proto.frame_sink(P)
+        addr = ("127.0.0.1", 5000)
+        proto.remote_addr = addr
+        proto.datagram_received(_rtp_pkt(1, 9000, SPS, marker=False), addr)
+        proto.datagram_received(_rtp_pkt(2, 9000, PPS, marker=False), addr)
+        proto.datagram_received(_rtp_pkt(3, 9000, IDR, marker=True), addr)
+        proto.datagram_received(_rtp_pkt(4, 15000, P, marker=True), addr)
         for _ in range(50):
             if len(proc.stdin.writes) >= 5:
                 break
@@ -231,6 +239,93 @@ def test_grabber_appends_aud_after_idr_to_flush_frame_zero_snapshot(monkeypatch)
         fg._SC + b"\x09\xf0",
         fg._SC + P,
     ]
+
+
+def test_grabber_multi_slice_idr_appends_aud_only_after_final_slice(monkeypatch):
+    """An 8-slice IDR (2 keyframes = 16 type-5 NALs) must emit AUD only after
+    the final slice (M=1) of each frame, never between slices; a broken panel
+    setting M=1 on multiple slices of the same timestamp disables AUD flushing;
+    and raw NALs without RTP marker metadata emit no premature AUDs."""
+    # Case 1: Standard 8-slice IDR (M=0 on slices 1..7, M=1 on slice 8), 2 keyframes.
+    proc = _Proc()
+    _spawner(monkeypatch, proc)
+    proto = media.RTPVideoProtocol()
+    addr = ("127.0.0.1", 5000)
+    proto.remote_addr = addr
+
+    async def run_multi_slice():
+        fg.start(proto)
+        proto.datagram_received(_rtp_pkt(1, 9000, SPS, marker=False), addr)
+        proto.datagram_received(_rtp_pkt(2, 9000, PPS, marker=False), addr)
+        seq = 3
+        for kf_ts in (9000, 279000):
+            for s in range(8):
+                sl = bytes([0x65, s])
+                proto.datagram_received(_rtp_pkt(seq, kf_ts, sl, marker=(s == 7)), addr)
+                seq += 1
+            proto.datagram_received(_rtp_pkt(seq, kf_ts + 6000, P, marker=True), addr)
+            seq += 1
+        expected_count = 2 + 2 * (8 + 1 + 1)  # SPS+PPS + 2 * (8 slices + 1 AUD + 1 P)
+        for _ in range(50):
+            if len(proc.stdin.writes) >= expected_count:
+                break
+            await asyncio.sleep(0.005)
+        fg._grabber.cancel()
+        await asyncio.gather(fg._grabber, return_exceptions=True)
+
+    asyncio.run(run_multi_slice())
+    aud_positions = [i for i, w in enumerate(proc.stdin.writes) if w == fg._SC + b"\x09\xf0"]
+    assert len(aud_positions) == 2
+    # Each AUD must appear immediately after slice index 7 of its keyframe.
+    assert proc.stdin.writes[aud_positions[0] - 1] == fg._SC + bytes([0x65, 7])
+    assert proc.stdin.writes[aud_positions[1] - 1] == fg._SC + bytes([0x65, 7])
+
+    # Case 2: Broken panel sets M=1 on every slice of the same timestamp -> auto-disables AUD.
+    proc2 = _Proc()
+    _spawner(monkeypatch, proc2)
+    proto2 = media.RTPVideoProtocol()
+    proto2.remote_addr = addr
+
+    async def run_broken_markers():
+        fg.start(proto2)
+        proto2.datagram_received(_rtp_pkt(1, 9000, SPS, marker=False), addr)
+        proto2.datagram_received(_rtp_pkt(2, 9000, PPS, marker=False), addr)
+        proto2.datagram_received(_rtp_pkt(3, 9000, bytes([0x65, 0]), marker=True), addr)
+        proto2.datagram_received(_rtp_pkt(4, 9000, bytes([0x65, 1]), marker=True), addr)
+        # Second keyframe (different timestamp) must now keep AUD disabled.
+        proto2.datagram_received(_rtp_pkt(5, 279000, bytes([0x65, 0]), marker=True), addr)
+        proto2.datagram_received(_rtp_pkt(6, 279000, bytes([0x65, 1]), marker=True), addr)
+        for _ in range(50):
+            if len(proc2.stdin.writes) >= 7:
+                break
+            await asyncio.sleep(0.005)
+        fg._grabber.cancel()
+        await asyncio.gather(fg._grabber, return_exceptions=True)
+
+    asyncio.run(run_broken_markers())
+    # Only slice 0 of keyframe 1 triggered AUD before slice 1 disabled it permanently.
+    assert proc2.stdin.writes.count(fg._SC + b"\x09\xf0") == 1
+
+    # Case 3: Raw NALs fed directly without RTP marker metadata -> never split slices.
+    proc3 = _Proc()
+    _spawner(monkeypatch, proc3)
+    raw_proto = _proto()
+
+    async def run_raw():
+        fg.start(raw_proto)
+        raw_proto.frame_sink(SPS)
+        raw_proto.frame_sink(PPS)
+        for s in range(8):
+            raw_proto.frame_sink(bytes([0x65, s]))
+        for _ in range(50):
+            if len(proc3.stdin.writes) >= 10:
+                break
+            await asyncio.sleep(0.005)
+        fg._grabber.cancel()
+        await asyncio.gather(fg._grabber, return_exceptions=True)
+
+    asyncio.run(run_raw())
+    assert proc3.stdin.writes.count(fg._SC + b"\x09\xf0") == 0
 
 
 def test_a_grabber_whose_ffmpeg_does_not_start_leaves_no_photo(monkeypatch):

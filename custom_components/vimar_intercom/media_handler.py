@@ -394,6 +394,13 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
 
     # Riceve ogni NAL riassemblato (frame grabber delle foto), se impostato.
     frame_sink = None
+    # RTP metadata for the packet currently being depacketized and the NAL
+    # passed to frame_sink (kept as attributes so frame_sink(nal) and
+    # _depacketize(payload, seq) retain their exact signatures).
+    _pkt_marker = False
+    _pkt_rtp_ts: int | None = None
+    _nal_frame_end = False
+    _nal_rtp_ts: int | None = None
     # Chiamato quando la targa ne manda di diversi: restore_sps_pps salva
     # _ps_by_panel nello storage di HA.
     on_sps_pps = None
@@ -782,6 +789,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                     # FU-A START that locked ``_next_seq``: latch them and
                     # include them in the GOP/sinks so the first IDR decodes.
                     self._deliver_rtp(rtp, payload)
+                    self._pkt_marker = bool(len(rtp) >= 12 and (rtp[1] & 0x80))
+                    self._pkt_rtp_ts = struct.unpack_from("!I", rtp, 4)[0] if len(rtp) >= 12 else None
                     self._depacketize(payload, seq)
                     return
                 # Duplicato o arrivato dopo che l'abbiamo dato per perso. ffmpeg (/av)
@@ -852,11 +861,14 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # duplicate of one still in the buffer was sent the first time.
         if rtp and seq not in self._reorder_buf:
             self._deliver_rtp(rtp, payload)
-        self._reorder_buf.setdefault(seq, (payload, now))
+        marker = bool(len(rtp) >= 12 and (rtp[1] & 0x80))
+        rtp_ts = struct.unpack_from("!I", rtp, 4)[0] if len(rtp) >= 12 else None
+        self._reorder_buf.setdefault(seq, (payload, now, marker, rtp_ts))
 
         while True:
             while self._next_seq in self._reorder_buf:
-                self._depacketize(self._reorder_buf.pop(self._next_seq)[0], self._next_seq)
+                pkt_payload, _, self._pkt_marker, self._pkt_rtp_ts = self._reorder_buf.pop(self._next_seq)
+                self._depacketize(pkt_payload, self._next_seq)
                 self._next_seq = (self._next_seq + 1) & 0xFFFF
             if not self._reorder_buf:
                 return
@@ -892,24 +904,33 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
 
     def _depacketize(self, payload, seq):
         """Depacketize RTP H.264 payload → send NAL units via WebSocket."""
+        marker = self._pkt_marker
+        rtp_ts = self._pkt_rtp_ts
+        self._pkt_marker = False
+        self._pkt_rtp_ts = None
         if len(payload) < 1:
             return
         nal_type = payload[0] & 0x1F
 
         if 1 <= nal_type <= 23:
             # Single NAL unit — send directly with Annex B start code
-            self._emit_nal(payload)
+            self._emit_nal(payload, frame_end=marker, rtp_ts=rtp_ts)
 
         elif nal_type == 24:  # STAP-A
-            # Aggregation: multiple NALs packed together
+            # Aggregation: multiple NALs packed together; only the last NAL
+            # ends the frame when the RTP marker bit is set.
             off = 1
+            nals = []
             while off + 2 <= len(payload):
                 nalu_size = struct.unpack_from('!H', payload, off)[0]
                 off += 2
                 if off + nalu_size > len(payload):
                     break
-                self._emit_nal(payload[off:off + nalu_size])
+                nals.append(payload[off:off + nalu_size])
                 off += nalu_size
+            last_idx = len(nals) - 1
+            for idx, nalu in enumerate(nals):
+                self._emit_nal(nalu, frame_end=(marker and idx == last_idx), rtp_ts=rtp_ts)
 
         elif nal_type == 28:  # FU-A
             # Fragmentation: one NAL split across packets
@@ -962,12 +983,12 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 if completed_type in (5, 7, 8) or self._nal_count <= 20:
                     _LOGGER.debug("FU-A END seq=%d nalType=%d totalSize=%d",
                                   seq, completed_type, len(self._fua_buf))
-                self._emit_nal(bytes(self._fua_buf))
+                self._emit_nal(bytes(self._fua_buf), frame_end=marker, rtp_ts=rtp_ts)
                 self._fua_buf = bytearray()
                 self._fua_started = False
                 self._fua_expected_seq = None
 
-    def _emit_nal(self, nal_data):
+    def _emit_nal(self, nal_data, frame_end=False, rtp_ts=None):
         """Queue a complete NAL unit for ordered sending via WebSocket.
 
         Ensures SPS→PPS→IDR ordering: if IDR arrives before SPS+PPS,
@@ -995,6 +1016,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 if self.on_sps_pps:
                     self.on_sps_pps()
         if nal_data and self.frame_sink:
+            self._nal_frame_end = frame_end
+            self._nal_rtp_ts = rtp_ts
             self.frame_sink(nal_data)
         if not nal_data or not ws_send_bytes or not self._nal_queue:
             return

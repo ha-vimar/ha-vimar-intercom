@@ -139,6 +139,10 @@ RECONFIGURE_MIN_INTERVAL = 3.0
 # startup, so cellular/HomeHub views promoted back onto transcoded video instead
 # of staying stuck on raw ~1.5 Mbit/s panel RTP for the rest of the call.
 TRANSCODER_RETRY_DELAYS = (1.0, 3.0)
+# Hard per-call ceiling on transcoder restart attempts: prevents an encoder
+# that keeps crashing after its first keyframe from restart-looping for the
+# entire call (reset on each new call/ring generation).
+TRANSCODER_MAX_RETRIES_PER_CALL = 4
 # Cellular / Home Hub remote views negotiate 132 kbit/s (480x360@15fps via
 # budget_video_target). Warming this tier alongside the 300 kbit/s LAN encoder
 # during incoming rings lets remote 4G/5G answers promote a warm encoder in
@@ -248,6 +252,7 @@ class VimarDoorbell(Camera):
         self._last_reconfigure_at = 0.0
         self._tmmbr_pending: asyncio.Task | None = None
         self._tc_retry_task: asyncio.Task | None = None
+        self._tc_retry_count = 0
         self._direct_rtp_event: asyncio.Event | None = None
         self._retirements: dict = {}
         # Bumped when a call or ring ends (and at a new ring): media_handler's
@@ -317,12 +322,19 @@ class VimarDoorbell(Camera):
         task.add_done_callback(_done)
         return task
 
-    def _retire_stale_generation_sessions(self) -> None:
+    def _retire_stale_generation_sessions(self, *, preserve_opening: bool = False) -> None:
         """Synchronously detach media sinks, placeholders, and Talk bridges on
         every session belonging to a retired call generation so neither an
         async on_video_ended() close nor a ring() generation bump after a
         missed end event can expose the next visitor's video or Talk channel."""
         for info in list(self.sessions.values()):
+            if preserve_opening and info.get("_opening_call"):
+                # Still waiting inside hub.stream_opened() (e.g. cloud
+                # reconnect or hang-up settle): not yet attached to any call
+                # media, so move it onto the new ring's generation instead of
+                # closing it right as stream_opened() lets it join the ring.
+                info["call_gen"] = self._call_gen
+                continue
             gen = info.get("call_gen")
             if gen is not None and gen != self._call_gen:
                 self._detach_session_media(info)
@@ -347,17 +359,28 @@ class VimarDoorbell(Camera):
     def _retire_proc(self, proc) -> None:
         self._retire(partial(stop_ffmpeg, proc, fast=True))
 
-    def _advance_generation(self) -> None:
+    def _advance_generation(self, *, preserve_opening: bool = False) -> None:
         """Take ownership of the old encoders before another call can start."""
         self._call_gen += 1
+        self._tc_retry_count = 0
         self._cancel_pending_reconfigure()
         self._cancel_transcoder_retry()
-        self._retire_stale_generation_sessions()
+        self._retire_stale_generation_sessions(preserve_opening=preserve_opening)
         self._retire_standby()
         tc, self._transcoder = self._transcoder, None
         if tc is not None:
             hkm.remove_video_sink(tc.feed, tc.video_proto)
             self._retire(tc.stop)
+
+    def on_call_started(self) -> None:
+        """A call was answered (e.g. from the HA card or service): retire any
+        unused cellular ring standby when no HomeKit view is active or opening."""
+        if (
+            not self._live_sessions()
+            and not getattr(self, "_standby_wanted", False)
+            and not any(info.get("starting") for info in self.sessions.values())
+        ):
+            self._retire_standby()
 
     # ── ring ──
 
@@ -372,7 +395,7 @@ class VimarDoorbell(Camera):
             cid = sip.pending_incoming.get("cid") if sip.ringing() else None
             previous = getattr(self, "_ring_cid", None)
             if not hkm.video_ready(self._hub) or (cid and previous and cid != previous):
-                self._advance_generation()
+                self._advance_generation(preserve_opening=True)
             self._ring_cid = cid
             self._ring_gen = self._call_gen
         self._char_ring.set_value(0)
@@ -774,6 +797,12 @@ class VimarDoorbell(Camera):
         """Schedule a bounded mid-call transcoder restart after an unexpected
         exit, startup failure, or delayed first RTP so cellular views recover
         bitrate adaptation."""
+        if getattr(self, "_tc_retry_count", 0) >= TRANSCODER_MAX_RETRIES_PER_CALL:
+            _LOGGER.warning(
+                "HomeKit: encoder restart limit (%d) reached for this call, staying on direct video",
+                TRANSCODER_MAX_RETRIES_PER_CALL,
+            )
+            return
         existing = getattr(self, "_tc_retry_task", None)
         if existing is not None and not existing.done():
             ev = getattr(self, "_direct_rtp_event", None)
@@ -843,9 +872,17 @@ class VimarDoorbell(Camera):
                     or not self._has_awaiting_tc_sessions(gen)
                 ):
                     return
+                used = getattr(self, "_tc_retry_count", 0)
+                if used >= TRANSCODER_MAX_RETRIES_PER_CALL:
+                    _LOGGER.warning(
+                        "HomeKit: encoder restart limit (%d) reached for this call, staying on direct video",
+                        TRANSCODER_MAX_RETRIES_PER_CALL,
+                    )
+                    return
+                self._tc_retry_count = used + 1
                 _LOGGER.info(
-                    "HomeKit: retrying video transcoder (attempt %d/%d)",
-                    attempt, len(delays),
+                    "HomeKit: retrying video transcoder (attempt %d/%d, call total %d/%d)",
+                    attempt, len(delays), self._tc_retry_count, TRANSCODER_MAX_RETRIES_PER_CALL,
                 )
                 try:
                     tc = await self._ensure_transcoder()
@@ -1545,10 +1582,12 @@ class VimarDoorbell(Camera):
 
     async def _open_call(self, session_info) -> bool:
         """Get a call (or the ring preview) carrying media for this view."""
+        session_info["_opening_call"] = True
         try:
             opened = await self._hub.stream_opened(reflex_guard=False)
             _mark(session_info, "stream_opened")
         finally:
+            session_info.pop("_opening_call", None)
             # stream_opened counts the viewer on its first line, before any
             # await, even when it says no call is coming or this start is
             # cancelled: the close has to give that place back either way.
@@ -1557,6 +1596,7 @@ class VimarDoorbell(Camera):
             # Closed while the hub was placing the call: nothing more for it,
             # above all no answer. The close gives the viewer back.
             return False
+        session_info["call_gen"] = self._call_gen
         if self._smooth and not hkm.video_ready(self._hub) and not sip.ringing():
             # Not during a ring: its panel may not be R.INTERCOM, whose SPS/PPS
             # the early start takes, and its early media brings the video
@@ -1723,8 +1763,21 @@ class VimarDoorbell(Camera):
                         return None
                     await asyncio.sleep(0.01)
                     waited += 0.01
-            video_arrived = hkm.video_ready(self._hub)
-            if video_arrived and not hkm.gop_has_keyframe():
+            if not hkm.video_ready(self._hub):
+                # SDP negotiated video, but no video RTP arrived within
+                # VIDEO_WAIT: feed a replaceable black H.264 placeholder so the
+                # phone still gets a valid picture (as before parallel audio)
+                # and upgrades seamlessly via switch_source() if RTP arrives.
+                _mark(session_info, "video begin")
+                video.begin([], [])
+                await self._start_black_placeholder(session_info, video)
+                if self._session_stale(session_info):
+                    return None
+                session_info["video_upgrade_task"] = self._spawn(
+                    self._upgrade_ring_video(session_info, stream_config, video)
+                )
+                return "black placeholder (no video yet)"
+            if not hkm.gop_has_keyframe():
                 # No whole keyframe cached (e.g. just after a lost packet): ask
                 # for one now. A panel that honours it (the 40515: IDR in about
                 # 0.25 s) opens the view at once instead of at its next own
@@ -1733,7 +1786,7 @@ class VimarDoorbell(Camera):
                 # the re-encoder decodes from it too.
                 self._spawn(sip.send_keyframe_request())
             tc = (await self._ensure_transcoder(session_info, target=target)
-                  if self._smooth and video_arrived else None)
+                  if self._smooth else None)
             if tc:
                 _mark(session_info, "transcoder")
             if self._session_stale(session_info):
@@ -1766,13 +1819,12 @@ class VimarDoorbell(Camera):
                 session_info["video_detach"] = lambda t=tc, v=video: t.remove_sink(v.on_live)
                 video_mode = "re-encoded"
             else:
-                if video_arrived:
-                    waited = 0.0
-                    while not hkm.gop_has_keyframe() and waited < KEYFRAME_WAIT:
-                        if self._session_stale(session_info):
-                            return None
-                        await asyncio.sleep(0.01)
-                        waited += 0.01
+                waited = 0.0
+                while not hkm.gop_has_keyframe() and waited < KEYFRAME_WAIT:
+                    if self._session_stale(session_info):
+                        return None
+                    await asyncio.sleep(0.01)
+                    waited += 0.01
                 if self._session_stale(session_info):
                     return None
                 if hkm.gop_has_keyframe():
@@ -1785,12 +1837,11 @@ class VimarDoorbell(Camera):
                 hkm.add_video_sink(video.on_live)
                 session_info["video_detach"] = lambda: hkm.remove_video_sink(video.on_live)
                 if self._smooth:
-                    # Mark EVERY smooth-mode direct fallback recoverable — even
-                    # when first RTP arrived after VIDEO_WAIT — so cellular
+                    # Mark smooth-mode direct fallback recoverable so cellular
                     # views never stay pinned on raw ~1.5 Mbit/s panel RTP.
                     session_info["awaiting_tc"] = True
                     if self._transcoder is None:
-                        self._schedule_transcoder_retry(self._call_gen, immediate=not video_arrived)
+                        self._schedule_transcoder_retry(self._call_gen)
                     elif (
                         self._transcoder.running
                         and self._transcoder.generation == self._call_gen
@@ -1887,6 +1938,7 @@ class VimarDoorbell(Camera):
                     or sip.answering()
                     or self._answering
                     or self._hub.in_call
+                    or self._hub.video_active
                     or self._hub.call_coming
                 ):
                     return
@@ -2618,6 +2670,8 @@ async def async_setup_homekit(hass: HomeAssistant, entry: ConfigEntry, hub):
     # Only now: a ring or the end of a call reaches an accessory that is up.
     hub.register_ring_callback(acc.ring)
     unregister_video_end = hub.register_video_end_callback(acc.on_video_ended)
+    reg_call_start = getattr(hub, "register_call_start_callback", None)
+    unregister_call_start = reg_call_start(acc.on_call_started) if reg_call_start else None
     acc._spawn(acc._keep_last_frame())
     _LOGGER.info("HomeKit: video doorbell published on %s:%d (%s, video %s, answer on %s)",
                  address, HOMEKIT_PORT, "paired" if driver.state.paired else "not paired",
@@ -2635,6 +2689,8 @@ async def async_setup_homekit(hass: HomeAssistant, entry: ConfigEntry, hub):
         acc._closed = True
         hub.unregister_ring_callback(acc.ring)
         unregister_video_end()
+        if unregister_call_start is not None:
+            unregister_call_start()
         # The notification and the QR link would otherwise outlive HomeKit.
         _hide_pairing(hass, entry.entry_id)
         for task in list(acc._tasks):

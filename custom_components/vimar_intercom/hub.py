@@ -171,6 +171,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._door_default_logged: set[str] = set()
         self._door_lock = asyncio.Lock()
         self._video_end_callbacks: list[Callable] = []  # video finito: la camera ferma lo stream di HA
+        self._call_start_callbacks: list[Callable] = []  # chiamata risposta: HomeKit ritira lo standby inutilizzato
         self._state_callbacks: list[Callable] = []
         self._model_callbacks: list[Callable] = []
         self._ws_broadcast_fn: Callable | None = None
@@ -524,6 +525,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     def _video_ended(self) -> None:
         self._call_each(self._video_end_callbacks, "Video")
+
+    def register_call_start_callback(self, callback: Callable) -> Callable[[], None]:
+        """Chiamata attiva (risposta da card, app o HomeKit). Restituisce l'annullamento."""
+        self._call_start_callbacks.append(callback)
+        return lambda: self._call_start_callbacks.remove(callback)
 
     def register_ring_callback(self, callback: Callable) -> None:
         self._ring_callbacks.append(callback)
@@ -1493,6 +1499,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 self._photo_gen += 1
             self._start_call_timeout()
             self._start_keyframe_loop()
+            self._call_each(self._call_start_callbacks, "CallStart")
         elif stale_end:
             # The end of an earlier call, arriving after another one started
             # (do_hangup broadcasts only after stop_media): touching timers and

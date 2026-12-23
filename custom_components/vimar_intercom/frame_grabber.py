@@ -58,11 +58,32 @@ def start(video_proto) -> None:
     for nal in ps or ():
         q.put_nowait(nal)
 
+    last_idr_mark_ts: int | None = None
+    aud_disabled = False
+
     def sink(nal: bytes) -> None:
-        nonlocal started
-        started = started or nal[0] & 0x1F == 7  # ffmpeg deve partire da un SPS
+        nonlocal started, last_idr_mark_ts, aud_disabled
+        nal_type = nal[0] & 0x1F if nal else 0
+        started = started or nal_type == 7  # ffmpeg deve partire da un SPS
+        frame_end = bool(getattr(video_proto, "_nal_frame_end", False))
+        rtp_ts = getattr(video_proto, "_nal_rtp_ts", None)
+        if (1 <= nal_type <= 5 and rtp_ts is not None
+                and last_idr_mark_ts is not None and rtp_ts == last_idr_mark_ts):
+            # Another slice arrived with the same RTP timestamp after we saw
+            # frame_end on this IDR: this panel sets the marker bit on multiple
+            # slices per frame, so disable AUD flushing to avoid splitting IDRs.
+            aud_disabled = True
         if started and not q.full():
             q.put_nowait(nal)
+            if nal_type == 5 and frame_end and not aud_disabled:
+                # Append an H.264 Access Unit Delimiter ONLY after the final
+                # slice of an IDR frame (RTP marker bit set) so single-slice
+                # panels flush frame 0 in ~42 ms while multi-slice IDR panels
+                # never emit broken per-slice JPEGs.
+                if rtp_ts is not None:
+                    last_idr_mark_ts = rtp_ts
+                if not q.full():
+                    q.put_nowait(b"\x09\xf0")
         if _clip_q is not None and not _clip_q.full():
             _clip_q.put_nowait(nal)
 
@@ -319,11 +340,6 @@ async def _grab(q: asyncio.Queue) -> None:
             while True:
                 nal = await q.get()
                 proc.stdin.write(_SC + nal)
-                if nal and (nal[0] & 0x1F) == 5:
-                    # Append an H.264 Access Unit Delimiter right after each IDR
-                    # so ffmpeg's h264_parser flushes the IDR into mjpeg at once
-                    # (~42 ms) instead of holding it 40-67 ms for P-frame #1.
-                    proc.stdin.write(_SC + b"\x09\xf0")
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass

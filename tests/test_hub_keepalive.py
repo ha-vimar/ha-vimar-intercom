@@ -235,6 +235,10 @@ def _ok200(extra: str) -> str:
      'Contact: <sip:12345@192.0.2.5:5070>;+sip.instance="<urn:uuid:ours>";expires=90\r\n', 90),
     ("Expires: 60\r\n", 60),
     ("", None),
+    # parameter names are case-insensitive (RFC 3261 7.3.1)
+    ('Contact: <sip:12345@192.0.2.5:5070>;+sip.instance="<urn:uuid:ours>";Expires=90\r\nExpires: 60\r\n', 90),
+    # a quoted display name is not a parameter
+    ('Contact: "a;expires=5" <sip:12345@192.0.2.5:5070>;+sip.instance="<urn:uuid:ours>";expires=90\r\n', 90),
 ])
 def test_the_granted_expiry_prefers_our_own_binding(monkeypatch, extra, expected):
     monkeypatch.setattr(sip.R, "DEVICE_UUID", "ours")

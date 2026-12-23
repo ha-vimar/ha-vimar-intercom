@@ -20,7 +20,7 @@ from . import plant_state as S
 from . import runtime as R
 from . import sdp as SDP
 from . import sip_message as SM
-from .inventory import DeviceInventory
+from .inventory import DeviceInventory, _after_name
 from .sdp import _answer_fits, _loggable, build_sdp, parse_sdp
 from .sip_message import (
     _angle_uri,
@@ -1291,7 +1291,7 @@ def _granted_expires(hdrs) -> int | None:
 
     for value in _split_contacts(hdrs):
         if (instance and instance in value) or (ours and ours in value):
-            m = re.search(r";\s*expires\s*=\s*(\d+)", value)
+            m = re.search(r";\s*expires\s*=\s*(\d+)", _after_name(value), re.I)
             if m and (granted := _number(m.group(1))) is not None:
                 return granted
     return _number(str(hdrs.get("expires", "")).strip())

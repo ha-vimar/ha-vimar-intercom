@@ -1287,3 +1287,37 @@ def test_a_stream_without_the_flush_is_never_restamped():
     for p in packets:
         t._send(p)
     assert sent == packets
+
+
+def test_no_output_rounds_the_panels_timestamps(monkeypatch):
+    """By default ffmpeg counts encoder time in declared frames: 1/15 s. An encoder
+    started mid-call puts its frames on the rounding edge, and pairs of them came out
+    with one timestamp (10.3 fps instead of 15); two JPEGs with one timestamp are an
+    error that ends the whole ffmpeg. Every output needs its own option."""
+    import asyncio
+
+    calls = []
+
+    async def spawn(*args, **_kw):
+        calls.append(args)
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _p: True)
+
+    async def run():
+        for snapshots in (True, False):
+            t = tc.Transcoder(None, None, snapshots=snapshots)
+            assert await t.start(lambda: ([], []))
+            await t.stop()
+
+    asyncio.run(run())
+    for args, encoders in zip(calls, (["libx264", "mjpeg"], ["libx264"]), strict=True):
+        # An output's options run from the "-an" that opens it to the next one.
+        starts = [i for i, a in enumerate(args) if a == "-an"] + [len(args)]
+        outputs = [args[a:b] for a, b in zip(starts, starts[1:], strict=False)]
+        assert [o[o.index("-c:v") + 1] for o in outputs] == encoders
+        for o in outputs:
+            assert o.count("-enc_time_base") == 1
+            i = o.index("-enc_time_base")
+            assert o[i + 1] == "1:90000" and i < o.index("-c:v")

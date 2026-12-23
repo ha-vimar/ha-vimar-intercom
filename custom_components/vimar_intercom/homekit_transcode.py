@@ -113,6 +113,14 @@ def budget_video_target(target: dict[str, int]) -> dict[str, int]:
 TRANSCODER_MAX_DELAY_US = 40000
 # How long to wait for ffmpeg to open its input port.
 BIND_TIMEOUT = 3.0
+# Both outputs keep the panel's 90 kHz clock. ffmpeg's default is one tick per
+# declared frame (a=framerate:15): every timestamp is rounded to 1/15 s. An
+# encoder started mid-call joins 1.5 ticks after its keyframe, right on the
+# rounding edge, and a few ms of panel jitter gave two pictures the same
+# timestamp: a third of them, so 10.3 fps instead of 15 on a 40517 view. The
+# JPEG encoder refuses two equal ones ("Invalid pts (63) <= last (63)") and takes
+# the whole ffmpeg down with it, the live video included.
+ENC_TIME_BASE = ("-enc_time_base", "1:90000")
 # A group longer than this (about 30 s of video) never saw its next SPS: the
 # encoder stopped sending keyframes. Kept, it would grow for the whole call.
 GOP_MAX_PACKETS = 1500
@@ -561,7 +569,7 @@ class Transcoder:
             f"+gte(t-prev_selected_t,{snapshot_interval:g})'"
         )
         snapshot_out = [
-            "-an", "-vf", snapshot_vf, "-fps_mode", "passthrough",
+            "-an", "-vf", snapshot_vf, "-fps_mode", "passthrough", *ENC_TIME_BASE,
             "-c:v", "mjpeg", "-strict", "unofficial", "-threads", "1", "-q:v", "5",
             "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
         ] if self.snapshots else []
@@ -580,7 +588,7 @@ class Transcoder:
             # stream. The photo and passive stream decoders already run this way.
             "-threads", "1",
             *LOOPBACK_INPUT, "-i", self._sdp,
-            "-an", "-vf", video_vf,
+            "-an", "-vf", video_vf, *ENC_TIME_BASE,
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
             "-profile:v", "baseline", "-pix_fmt", "yuv420p",
             "-fps_mode", "passthrough",

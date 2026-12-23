@@ -49,7 +49,7 @@ All in `custom_components/vimar_intercom/`.
   there, the hooks (`if trace.ON:` in the hot paths) write timings and quality counters to
   `/tmp/vimar_trace.jsonl`, numbers only: no payloads, addresses or ids.
   `tools/analyze_trace.py` turns the file into a waterfall per call and a verdict for the
-  video, for hearing the street and for being heard there.
+  video, for hearing the street and for being heard there. How to use it: "Tracing a call" below.
 - `config_flow.py`: config flow (QR, manual, zeroconf `_eipvdes._tcp`) with transport probe.
   `options_flow.py`: the options flow (network, settings, HomeKit, /av key, phonebook
   fetch/import from intercom or cloud).
@@ -107,6 +107,26 @@ python -m pytest --cov=custom_components/vimar_intercom --cov-branch --cov-repor
 `ruff check .` must be clean on the whole repo, the integration included (rules in
 `pyproject.toml`; the CI job pins the ruff version). A `# noqa` needs the rule code and, when
 it is not obvious, a comment with the reason.
+
+## Tracing a call
+
+When a view is slow, freezes or sounds bad, measure it before changing code. The trace works on
+both transports and changes nothing in the call.
+
+1. Turn it on: `touch /config/.vimar_trace_enabled` (Home Assistant's configuration folder). No
+   restart: it is picked up within a keepalive, and a log line says "Performance trace ON".
+2. Make the calls. Note what the person saw and the time: the trace cannot see the phone's screen.
+3. Copy the file out: `docker cp homeassistant:/tmp/vimar_trace.jsonl .` It stays on the machine that
+   made it; it holds no addresses, ids, keys or sound, but it does say when somebody rang.
+4. `python3 tools/analyze_trace.py vimar_trace.jsonl [--call N] [--no-timeline]`: the milliseconds of
+   each call, split into our code, ffmpeg and waiting for the panel or the network, then a verdict for
+   the video, for hearing the street and for being heard there.
+5. Turn it off: delete the toggle file, then the trace.
+
+Adding a hook: `if trace.ON: trace.event("layer", "name", ref, count=n)`. Names are lowercase
+literals, `meta` is numbers only (the writer drops anything else), and `ref` comes from
+`trace.session_ref(info)` or the call. Never await, open or decode anything in a hook. Teach
+`WAITED_FOR` in the analyzer who a new event was waiting for, and test both in `tests/test_perf_trace.py`.
 
 ## Conventions
 

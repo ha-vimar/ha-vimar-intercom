@@ -1422,6 +1422,62 @@ def test_squillo_biforcato_dal_relay_e_cancel_del_ramo_doppio(monkeypatch):
     run(s())
 
 
+def _slow_dead_call(rig, monkeypatch):
+    """The call up has lost its BYE and its RTP, and a slow browser makes telling
+    everybody that it ended take a while."""
+    monkeypatch.setattr(media, "last_rx_age", lambda: 5.0)
+
+    async def slow(payload):
+        rig.ws_events.append(payload)
+        await asyncio.sleep(0.05)
+    rig.hub.set_ws_broadcast(slow)
+
+
+def test_the_relays_second_branch_cannot_take_the_ring_that_closes_a_dead_call(monkeypatch):
+    """Cloud: a new ring closes a call whose BYE was lost. While that call is being
+    closed the relay's second branch arrives: it still gets the 482, and the ring
+    stays the first branch's (which got a 486, so the relay was left with nothing)."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            rig.ring("ring-dead")
+            await wait_until(lambda: rig.rings == 1)
+            assert (await rig.hub.async_answer())[0]
+            _slow_dead_call(rig, monkeypatch)
+            real = rig.peer.fork_ring("ring-new", "pnl", rig.peer.sdp())
+            await wait_until(lambda: rig.rings == 2)
+            await wait_until(lambda: rig.peer.got(is_(code=183, cid="ring-new")))
+            refused = [(m.code, m.branch == real) for m in rig.peer.got(is_(cid="ring-new"))
+                       if m.code in (482, 486)]
+            assert refused == [(482, False)]
+            assert (await rig.hub.async_answer())[0]
+            ok200 = await rig.peer.wait_for(is_(code=200, cid="ring-new", cseq="INVITE"))
+            assert ok200.branch == real and rig.hub.status == "in_call"
+            rig.bye(ok200)
+            await wait_until(lambda: rig.hub.status == "idle")
+    run(s())
+
+
+def test_a_ring_cancelled_while_it_closes_a_dead_call_does_not_ring(monkeypatch):
+    """Same moment, but the visitor's ring is over before the dead call is closed:
+    its CANCEL gets 200 and the INVITE 487. It rang for 90 s with nobody there."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            rig.ring("ring-dead")
+            await wait_until(lambda: rig.rings == 1)
+            assert (await rig.hub.async_answer())[0]
+            _slow_dead_call(rig, monkeypatch)
+            rig.ring("ring-new")
+            rig.peer.request("CANCEL", "ring-new", 1, "pnl")
+            await rig.peer.wait_for(is_(code=487, cid="ring-new"))
+            assert (await rig.peer.wait_for(is_(cid="ring-new", cseq="CANCEL"))).code == 200
+            await asyncio.sleep(0.2)
+            assert rig.rings == 1 and rig.hub.status == "idle"
+            assert not rig.peer.got(is_(code=183, cid="ring-new"))
+    run(s())
+
+
 def test_relay_che_non_manda_mai_l_ack_la_chiamata_resta_su(monkeypatch):
     """Sul relay cloud l'ACK del nostro 200 OK non arriva mai, anche a chiamata perfetta
     (m4r1k, 40517). Nessun «senza ACK → BYE» (ogni chiamata cloud cadrebbe dopo ~32 s) e

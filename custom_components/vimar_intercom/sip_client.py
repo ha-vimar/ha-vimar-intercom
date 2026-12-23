@@ -2312,8 +2312,18 @@ async def handle_incoming_invite(raw):
             )
             _set_in_call(False)
             _clear_call_state()
+            # Ours before the first await: the relay's second branch comes a few
+            # ms later and must find the ring taken (482), not take it itself.
+            pending_incoming.update(cid=cid, branch=_via_branch(hdrs), resp=None,
+                                    cancelled=False, cancelled_elsewhere=False)
             await media.stop_media()
             await broadcast("call_ended", "Chiamata terminata (nessun media)")
+            if pending_incoming["cid"] == cid and pending_incoming["cancelled"]:
+                _LOGGER.info("Ring %s cancelled while the dead call was closing", cid[:24])
+                await send(f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
+                           f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
+                           f"Content-Length: 0\r\n\r\n")
+                return
 
     if ringing() or answering() or in_call or calling:
         # Occupato (un'altra targa mentre questa squilla, o durante una chiamata):

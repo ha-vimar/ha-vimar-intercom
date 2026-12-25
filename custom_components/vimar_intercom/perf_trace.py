@@ -37,6 +37,7 @@ import logging
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -118,11 +119,17 @@ def refresh() -> bool:
 
 def _open() -> None:
     global ON, _writer
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         fd = os.open(_path, flags, 0o600)
     except OSError as err:
         _LOGGER.warning("Performance trace not started: %s", err.strerror)
+        return
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        os.close(fd)
+        _LOGGER.warning("Performance trace not started: %s is not a regular file owned by us", _path)
         return
     _metrics.clear()
     _writer = _Writer(fd)
@@ -736,8 +743,10 @@ def phone_report(layer: str, block: bytes, clock: int, ref: Ref | None = None) -
     event(layer, "phone_report", ref, **meta)
 
 
-def picture(jpeg: bytes) -> dict[str, int]:
+def picture(jpeg: bytes | None) -> dict[str, int]:
     """Size of a JPEG: few bytes for many pixels is a grey picture."""
+    if not isinstance(jpeg, bytes | bytearray):
+        return {}
     out = {"bytes": len(jpeg)}
     i = 2
     while i + 9 < len(jpeg) and jpeg[i] == 0xFF:

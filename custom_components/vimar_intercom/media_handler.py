@@ -1760,7 +1760,9 @@ async def _tx_loop():
             if t_view is None:
                 t_view = loop.time()
             if trace.ON:
-                trace.pacer("rtp", "voice_pacer", len(ap.tx_buf), _trace_ref)
+                queued = (max(len(ap.tx_buf), *(len(b) for b in ap.tx_over.values()))
+                          if ap.tx_over else len(ap.tx_buf))
+                trace.pacer("rtp", "voice_pacer", queued, _trace_ref)
             if len(ap.tx_buf) >= 160:
                 frame = bytes(ap.tx_buf[:160])
                 del ap.tx_buf[:160]

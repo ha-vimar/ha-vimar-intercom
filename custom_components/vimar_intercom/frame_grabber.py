@@ -348,7 +348,7 @@ async def _grab(q: asyncio.Queue) -> None:
         try:
             while True:
                 nal = await q.get()
-                if trace.ON and nal[0] & 0x1F == 5:
+                if trace.ON and nal and nal[0] & 0x1F == 5:
                     trace.once("grabber", "first_idr_fed", tref)
                 proc.stdin.write(_SC + nal)
                 await proc.stdin.drain()

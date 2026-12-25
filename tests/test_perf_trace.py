@@ -130,6 +130,33 @@ class TestToggle:
         assert trace.refresh() is False
         assert "not started" in caplog.text and (tmp_path / "victim").read_text() == "x"
 
+    def test_a_fifo_or_foreign_file_in_its_place_is_not_opened(self, files, monkeypatch, caplog):
+        toggle, out = files
+        os.mkfifo(out)
+        toggle.touch()
+        # No reader on the FIFO: O_NONBLOCK fails immediately instead of blocking.
+        assert trace.refresh() is False
+        assert "not started" in caplog.text
+        # With a reader open on the FIFO, os.open succeeds and S_ISREG rejects it.
+        reader_fd = os.open(out, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            assert trace.refresh() is False
+            assert "not a regular file" in caplog.text
+        finally:
+            os.close(reader_fd)
+        out.unlink()
+
+        out.write_text("")
+        real_fstat = os.fstat
+
+        def foreign_fstat(fd):
+            st = real_fstat(fd)
+            return SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid + 1, st_size=st.st_size)
+
+        monkeypatch.setattr(trace.os, "fstat", foreign_fstat)
+        assert trace.refresh() is False
+        assert trace.ON is False and trace._writer is None
+
     def test_it_stops_at_its_size_until_the_toggle_is_removed(self, files, monkeypatch, caplog):
         toggle, out = files
         monkeypatch.setattr(trace, "MAX_BYTES", 400)
@@ -408,6 +435,8 @@ def test_the_size_of_a_picture():
     jpeg = (b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08" + struct.pack("!HH", 240, 320) + b"\x03" * 20)
     assert trace.picture(jpeg) == {"bytes": len(jpeg), "height": 240, "width": 320}
     assert trace.picture(b"\xff\xd8junk") == {"bytes": 6}
+    assert trace.picture(None) == {}
+    assert trace.picture("not-bytes") == {}
     assert trace.video_size(None) == {}
 
 
@@ -510,11 +539,50 @@ def test_the_whole_way_of_the_sound_is_measured(on, monkeypatch):
     assert not trace._metrics
 
 
+def test_a_second_speaker_in_tx_over_is_counted_by_the_voice_pacer(on, monkeypatch):
+    """When speaker A stops (tx_buf empty) while speaker B keeps talking in
+    tx_over, the pacer trace must still see speaker B's queued voice."""
+    proto = media.RTPAudioProtocol()
+    proto.remote_addr, proto.tx_enabled = ("192.0.2.9", 4000), True
+    proto.send_rtp = lambda _payload: None
+    monkeypatch.setattr(media, "audio_proto", proto)
+    monkeypatch.setattr(media, "video_proto", None)
+    monkeypatch.setattr(media, "_trace_ref", (1, 0))
+    ann, bob = object(), object()
+
+    async def run():
+        turns = iter([
+            lambda: (media.send_audio(tone(), source=ann), media.send_audio(tone(), source=bob)),
+            lambda: (media.send_audio(tone(), source=ann), media.send_audio(tone(), source=bob)),
+            lambda: media.send_audio(tone(), source=bob),
+            lambda: media.send_audio(tone(), source=bob),
+        ])
+        real_sleep = asyncio.sleep
+
+        async def tick(_delay):
+            await real_sleep(0)
+            speak = next(turns, None)
+            if speak is None:
+                raise asyncio.CancelledError
+            speak()
+
+        monkeypatch.setattr(media.asyncio, "sleep", tick)
+        await media._tx_loop()
+        await media.stop_media()
+        proto.ffmpeg_av_sock.close()
+
+    asyncio.run(run())
+    totals = {e["event"]: e["meta"] for e in written(on)}
+    assert totals["voice_pacer_total"]["voice_ms"] == 80
+    assert totals["voice_pacer_total"]["holes"] == 0
+
+
 def test_a_first_keyframe_ffmpeg_skips_is_not_encoder_delay(on, monkeypatch):
     """Without its SPS the first keyframe cannot be decoded: the output starts from
-    the next one, and that wait was read as a delay of every frame of the call."""
+    the next one, and that wait was read as a delay of every frame of the call.
+    Works identically with tracing off and across a 32-bit timestamp wrap."""
     def pkt(seq, ts, nal, marker=False):
-        return struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | 96, seq, ts, 0x1234) + nal
+        return struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | 96, seq, ts & 0xFFFFFFFF, 0x1234) + nal
 
     clock = Clock()
     monkeypatch.setattr(tc, "time", clock)
@@ -528,6 +596,19 @@ def test_a_first_keyframe_ffmpeg_skips_is_not_encoder_delay(on, monkeypatch):
             t._from_encoder(pkt(i, 777 + (i - 2) * 6000, nal, True), ("127.0.0.1", 1))
     assert [round(d * 1000) for d in t.frame_delays] == [66, 66]
     assert "first_frame_fed" in {e["event"] for e in written(on)}
+
+    # Tracing is now OFF: frame_delays must match, including across a 32-bit wrap.
+    assert trace.ON is False
+    t2 = tc.Transcoder(None, None)
+    t2._feed.close()
+    t2._feed = SimpleNamespace(sendto=lambda *_a: None)
+    base_ts = 0xFFFF_F000
+    for i, nal in enumerate((b"\x65\x88", b"\x41\x9a", b"\x65\x88", b"\x41\x9a")):
+        t2._send(pkt(i, base_ts + i * 6000, nal))
+        clock.now += 0.066
+        if i >= 2:
+            t2._from_encoder(pkt(i, 0xFFFF_E000 + (i - 2) * 6000, nal, True), ("127.0.0.1", 1))
+    assert [round(d * 1000) for d in t2.frame_delays] == [66, 66]
 
 
 # ─── the report ──────────────────────────────────────────────────────────────

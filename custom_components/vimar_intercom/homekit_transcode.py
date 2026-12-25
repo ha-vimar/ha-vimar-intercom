@@ -374,11 +374,11 @@ class Transcoder:
     _trace_ref = trace.NO_CALL
     _trace_name = "encoder"
     _trace_started = 0.0
-    # The newest keyframe fed, and the one the output starts from. ffmpeg skips
-    # what it cannot decode (a first keyframe without its SPS), and then all the
-    # delays read too long by that much.
-    _trace_idr: int | None = None
-    _trace_skip = 0
+    # The newest keyframe fed before the first output frame, and its relative
+    # timestamp offset. ffmpeg skips what it cannot decode (a first keyframe
+    # without its SPS), and otherwise every delay reads too long by that much.
+    _first_idr_label: int | None = None
+    _in_skip = 0
 
     def __init__(
         self,
@@ -1038,8 +1038,8 @@ class Transcoder:
             return
         if fed_ts is not None:
             self._note_fed(fed_ts)
-            if trace.ON and self._out_first_ts is None and 5 in _nal_types(packet):
-                self._trace_idr = self._fed_label
+            if self._out_first_ts is None and 5 in _nal_types(packet):
+                self._first_idr_label = self._fed_label
 
     def _from_encoder(self, data: bytes, addr) -> None:
         if len(data) < 12 or is_rtcp(data):
@@ -1056,11 +1056,12 @@ class Transcoder:
             ts = struct.unpack_from("!I", data, 4)[0]
             if self._out_first_ts is None:
                 self._out_first_ts = ts
-                if trace.ON and self._trace_idr in self._in_at:
-                    self._trace_skip = self._trace_idr
-                    trace.event(self._trace_name, "first_frame_fed", self._trace_ref,
-                                at=self._in_at[self._trace_idr])
-            fed = self._fed_at(((ts - self._out_first_ts) & 0xFFFFFFFF) + self._trace_skip)
+                if self._first_idr_label in self._in_at:
+                    self._in_skip = self._first_idr_label
+                    if trace.ON:
+                        trace.event(self._trace_name, "first_frame_fed", self._trace_ref,
+                                    at=self._in_at[self._first_idr_label])
+            fed = self._fed_at(((ts - self._out_first_ts) + self._in_skip) & 0xFFFFFFFF)
             if fed is not None and len(self.frame_delays) < FRAME_DELAY_SAMPLES:
                 self.frame_delays.append(time.monotonic() - fed)
         had_keyframe = self.gop.has_keyframe

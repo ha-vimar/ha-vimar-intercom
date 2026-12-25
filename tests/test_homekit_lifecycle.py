@@ -4433,6 +4433,93 @@ def test_a_view_still_opening_when_the_panel_hangs_up_is_not_held(transcoding, a
     asyncio.run(scenario())
 
 
+def test_a_held_view_is_not_live_and_does_not_constrain_an_outgoing_view(transcoding, acc, monkeypatch):
+    """A held cellular view waits between rings: it is not live, does not
+    constrain another phone's outgoing view, and closes as soon as that phone
+    starts a new outgoing call."""
+    a, _procs, gate = acc
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+        s.ring()
+        held = await s.open()  # cellular 132k, 480x360
+        s.panel_hangs_up()
+        assert held["held"]
+        assert not a._live_sessions()
+        assert a._effective_video_target()["max_bitrate"] == hk.DEFAULT_BITRATE
+
+        # Reconfigure while held updates v_target for handover without touching
+        # the reconfigure throttle or spawning a transcoder.
+        a._last_reconfigure_at = 0.0
+        assert await a.reconfigure_stream(held, {"v_max_bitrate": 96})
+        assert held["v_target"]["max_bitrate"] == 96
+        assert a._last_reconfigure_at == 0.0
+
+        # A LAN phone opens an outgoing view during the grace window.
+        s.video = a._hub.in_call = True
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        lan = a.sessions["s2"] = {**session(), "id": "s2", "stream_idx": 1}
+        assert await a.start_stream(lan, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        assert held["stopping"], "the held view is released when a new outgoing call opens"
+        assert a._transcoder is not None and a._transcoder.max_bitrate == 299
+        await _drain_tasks(a)
+        assert "closed_at" in held
+        await a.stop_stream(lan)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_an_outgoing_view_while_a_held_view_closes_still_hangs_up_at_once(
+    transcoding, acc, monkeypatch
+):
+    """Phone B opens an outgoing view while Phone A is held, then cancels before
+    Phone A's ffmpeg finishes exiting: once Phone A releases its hub viewer slot,
+    Phone B's hang-up check still hangs up immediately instead of waiting 30 s."""
+    a, _procs, gate = acc
+    real_stop = hk.stop_ffmpeg
+    unblock_held = asyncio.Event()
+    held_closing = asyncio.Event()
+
+    async def scenario():
+        s = Street(a, gate, monkeypatch)
+        monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+        s.ring()
+        held = await s.open()
+        held_proc = held["proc"]
+        s.panel_hangs_up()
+        assert held["held"] and a._hub._stream_viewers == 1
+
+        async def slow_held_stop(proc, **kw):
+            if proc is held_proc:
+                held_closing.set()
+                await unblock_held.wait()
+            return await real_stop(proc, **kw)
+
+        monkeypatch.setattr(hk, "stop_ffmpeg", slow_held_stop)
+
+        s.video = a._hub.in_call = a._hub._busy_now = a._hub._auto_called = True
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        lan = a.sessions["s2"] = {**session(), "id": "s2", "stream_idx": 1}
+        assert await a.start_stream(lan, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        await held_closing.wait()
+        assert held.get("viewer") is True, "held view still holds its hub viewer slot"
+
+        stop_lan = asyncio.create_task(a.stop_stream(lan))
+        await asyncio.sleep(0.01)
+        unblock_held.set()
+        await stop_lan
+        await _drain_tasks(a)
+        assert a._hub._stream_viewers == 0
+        assert "hangup" in a._hub.log
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
+
 # ── the spare cellular encoder of a ring nobody opens ──
 
 def _unopened_ring(a, monkeypatch, keep):

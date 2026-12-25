@@ -574,8 +574,9 @@ def reset_state() -> None:
     lock = asyncio.Lock()
     _answering_cid = None
     _pending_ack_sdp = None
-    global granted_expiry, registered_at, last_register_code, _tls_connected_at
+    global granted_expiry, registered_at, last_register_code, _tls_connected_at, _local_hangup
     _tls_connected_at = None
+    _local_hangup = False
     cancel_reconnect()
     _cancel_call_media_watchdog()
     for task in list(_background):
@@ -2089,20 +2090,37 @@ async def _send_authenticated_bye(
         _peer_closed_cids.discard(cid)
 
 
+_local_hangup = False
+
+
+def local_hangup() -> bool:
+    """True while do_hangup() is ending the current call locally."""
+    return _local_hangup
+
+
 async def do_hangup(on_local_end=None):
     """End the call: at once locally, then wait for the BYE's answer.
 
     on_local_end: called once the call has ended locally (media off,
     call_ended broadcast) and the BYE has left, before that wait.
     """
+    global _local_hangup
     if calling and (q := pending_responses.get(call_state["call_id"])):
         # "Annulla" mentre la targa squilla: do_call manda il CANCEL ed esce. Fino
         # alla 1.0.9 do_call restava in attesa e, al 200 OK, la chiamata partiva
         # lo stesso dopo il riaggancio.
         q.put_nowait(_CANCEL)
-    _set_calling(False)
-    if not in_call or not call_state["call_id"]:
-        _set_in_call(False)
+    _local_hangup = True
+    try:
+        _set_calling(False)
+        if not in_call or not call_state["call_id"]:
+            _set_in_call(False)
+            local_only = True
+        else:
+            local_only = False
+    finally:
+        _local_hangup = False
+    if local_only:
         if not ringing():  # non spegnere l'anteprima di uno squillo
             await media.stop_media()
         await broadcast("call_ended", "Chiamata terminata")
@@ -2129,7 +2147,11 @@ async def do_hangup(on_local_end=None):
     # risposta, e sul cloud un BYE non autenticato o senza risposta teneva la card
     # "in chiamata" per 5 s. call_state resta finché il BYE finisce, così un BYE
     # incrociato della targa trova ancora il dialogo (200, non 481).
-    _set_in_call(False)
+    _local_hangup = True
+    try:
+        _set_in_call(False)
+    finally:
+        _local_hangup = False
     _cancel_call_media_watchdog()
     try:
         await media.stop_media()
@@ -2320,9 +2342,11 @@ async def handle_incoming_invite(raw):
             await broadcast("call_ended", "Chiamata terminata (nessun media)")
             if pending_incoming["cid"] == cid and pending_incoming["cancelled"]:
                 _LOGGER.info("Ring %s cancelled while the dead call was closing", cid[:24])
-                await send(f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
-                           f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
-                           f"Content-Length: 0\r\n\r\n")
+                resp = (f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
+                        f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
+                        f"Content-Length: 0\r\n\r\n")
+                pending_incoming["resp"] = resp
+                await send(resp)
                 return
 
     if ringing() or answering() or in_call or calling:

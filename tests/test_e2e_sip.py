@@ -1475,6 +1475,7 @@ def test_a_ring_cancelled_while_it_closes_a_dead_call_does_not_ring(monkeypatch)
             await asyncio.sleep(0.2)
             assert rig.rings == 1 and rig.hub.status == "idle"
             assert not rig.peer.got(is_(code=183, cid="ring-new"))
+            assert (sip.pending_incoming["resp"] or "").startswith("SIP/2.0 487 ")
     run(s())
 
 
@@ -1611,6 +1612,7 @@ def test_bye_sfidato_con_407_si_autentica_e_chiude(monkeypatch):
     ("the panel hangs up", True),
     ("the panel gives up ringing", True),
     ("we hang up", False),
+    ("watchdog hangs up", False),
     ("answered on another device", False),
     ("declined here", False),
 ])
@@ -1640,7 +1642,7 @@ def test_only_the_panel_ending_a_ring_makes_the_view_wait(monkeypatch, transport
             rig.ring()
             await rig.peer.wait_for(is_(code=183))
             await wait_until(lambda: acc._ring_panel, what="the ring")
-            if end in ("the panel hangs up", "we hang up"):
+            if end in ("the panel hangs up", "we hang up", "watchdog hangs up"):
                 assert (await rig.hub.async_answer())[0]
                 ok = await rig.peer.wait_for(is_(code=200, cseq="INVITE"))
                 to_tag = ok.h("to").split("tag=")[1]
@@ -1652,6 +1654,8 @@ def test_only_the_panel_ending_a_ring_makes_the_view_wait(monkeypatch, transport
                 rig.peer.request("CANCEL", "ring-1", 1, "pnl")
             elif end == "we hang up":
                 await rig.hub.async_hangup()
+            elif end == "watchdog hangs up":
+                await sip.do_hangup()
             elif end == "declined here":
                 await sip.do_decline_incoming()
             else:

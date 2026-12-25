@@ -449,7 +449,8 @@ class VimarDoorbell(Camera):
         if (self._closed or not self._ring_panel
                 or getattr(self, "_ring_gen", None) != self._call_gen
                 or time.monotonic() - self._ring_at > RERING_RING_AGE
-                or getattr(self._hub, "hanging_up", False)):
+                or getattr(self._hub, "hanging_up", False)
+                or getattr(sip, "local_hangup", lambda: False)()):
             return False
         pending = sip.pending_incoming
         return self._ring_connected or bool(
@@ -505,7 +506,7 @@ class VimarDoorbell(Camera):
                 self._hand_over(info)
             else:
                 info["stopping"] = True
-                self._spawn(self._end_from_panel(info))
+                info["_end_task"] = self._spawn(self._end_from_panel(info))
 
     def _hand_over(self, info) -> None:
         """Move a held view to the ring that is on now: same session, same
@@ -768,8 +769,9 @@ class VimarDoorbell(Camera):
             _mark(session_info, "answer")
 
     def _live_sessions(self) -> bool:
-        """A view is open, or opening, and not closing."""
+        """A view is open, or opening, and not closing or held between rings."""
         return any(("proc" in i or i.get("starting")) and not i.get("stopping")
+                   and not i.get("held")
                    for i in self.sessions.values())
 
     def _first_audio(self, session_info) -> None:
@@ -818,7 +820,7 @@ class VimarDoorbell(Camera):
         targets = [
             info["v_target"]
             for info in self.sessions.values()
-            if info.get("v_target") and not info.get("stopping")
+            if info.get("v_target") and not info.get("stopping") and not info.get("held")
         ]
         if extra:
             targets.append(extra)
@@ -1763,6 +1765,11 @@ class VimarDoorbell(Camera):
 
     async def _open_call(self, session_info) -> bool:
         """Get a call (or the ring preview) carrying media for this view."""
+        if not sip.ringing():
+            # Another phone is placing a new outgoing call while a previous
+            # ring's view was held: release that held view immediately so its
+            # viewer slot and bitrate constraints do not interfere.
+            self._release_held()
         session_info["_opening_call"] = True
         try:
             opened = await self._hub.stream_opened(reflex_guard=False)
@@ -2501,6 +2508,22 @@ class VimarDoorbell(Camera):
             return
         if self._live_sessions():
             return
+        # If a recently released held view (or other closing view) has not yet
+        # returned its hub viewer slot, wait for it so an abandoned outgoing
+        # call hangs up immediately instead of waiting for STREAM_HANGUP_DELAY.
+        cur = asyncio.current_task()
+        pending = [
+            t for i in list(self.sessions.values())
+            if i.get("stopping") and i.get("viewer")
+            for t in (i.get("closing") or i.get("_end_task"),)
+            if t is not None and t is not cur and not t.done()
+        ]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            if expected_gen is not None and expected_gen != self._call_gen:
+                return
+            if self._live_sessions():
+                return
         if self._hub.should_hang_up_for_viewers(self._answered):
             self._answered = False
             gen = self._call_gen
@@ -2548,7 +2571,7 @@ class VimarDoorbell(Camera):
             session_info["v_target"] = merged
             _LOGGER.info("HomeKit: stream reconfigure for %s (%s)",
                          session_info.get("address"), _format_stream_config(stream_config))
-            if self._smooth and not session_info.get("stopping"):
+            if self._smooth and not session_info.get("stopping") and not session_info.get("held"):
                 self._last_reconfigure_at = time.monotonic()
                 bounds_changed = any(k in target for k in ("max_width", "max_height", "max_fps"))
                 await self._reconfigure_transcoder(

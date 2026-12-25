@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ import time
 from . import const as C
 from . import log_redact, model_detect, validate
 from . import media_handler as media
+from . import perf_trace as trace
 from . import plant_state as S
 from . import runtime as R
 from . import sdp as SDP
@@ -266,11 +268,42 @@ def _log_full(direction: str, msg: str) -> None:
 
 
 def _simple_contact():
-    """Contact URI for in-dialog responses (180/200 to incoming INVITE)."""
+    """Contact URI for out-of-dialog requests (MESSAGE) and local UDP."""
     port = _my_port()
     if R.USE_LOCAL_UDP:
         return f"<sip:{R.SIP_USER}@{MY_IP}:{port}>"
     return f"<sip:{R.SIP_USER}@{MY_IP}:{port};transport=tls>"
+
+
+def _dialog_contact():
+    """Contact header value for dialog-forming messages (INVITE, 183, 180, 200 OK).
+
+    On cloud TLS, include ``+sip.instance`` (matching REGISTER and outgoing
+    INVITE) so Flexisip can match our registered outbound/GRUU binding when
+    routing in-dialog ACK/BYE back to us. On local UDP, return bare Contact.
+    """
+    base = _simple_contact()
+    if R.USE_LOCAL_UDP:
+        return base
+    return f'{base};+sip.instance="<urn:uuid:{R.DEVICE_UUID}>"'
+
+
+def _rr_block(route_set: list[str] | None) -> str:
+    """RFC 3261 §12.1.1: copy all Record-Route headers from an incoming INVITE
+    verbatim in exact order into dialog-forming 18x/2xx responses.
+
+    Without Record-Route in 183/200 OK, Vimar's cloud 40517 (Linphonec behind
+    127.0.0.1:6095) gets an empty route set and cannot route ACK or BYE back
+    through Flexisip to HA: when the panel ends an answered ring, HA never sees
+    BYE, stays stuck in in_call=True, and rejects follow-up rings with 486 Busy
+    Here. Empty on local UDP where incoming INVITEs carry no Record-Route.
+    """
+    if not route_set:
+        return ""
+    return "".join(
+        f"Record-Route: {rr}\r\n" for rr in route_set
+        if "\r" not in rr and "\n" not in rr
+    )
 
 
 def _gen(prefix="z9hG4bK"):
@@ -369,8 +402,19 @@ def _resolve_sip_targets(proxy: str, default_port: int) -> list[tuple[str, int]]
     return targets
 
 
+# Cloud TLS: how long sent data may stay unacknowledged before the kernel gives
+# the connection up. Longer than an ordinary WAN or Wi-Fi hiccup.
+TLS_USER_TIMEOUT_MS = 15_000
+# When the current cloud TLS connection was opened (time.monotonic()), None when
+# there is none or _reconnect() has already taken it into account.
+_tls_connected_at: float | None = None
+
+
 async def connect():
-    global reader, writer, lock, _udp_sock, _udp_target, MY_IP
+    global reader, writer, lock, _udp_sock, _udp_target, MY_IP, _tls_connected_at
+    started = time.monotonic()
+    if trace.ON:
+        trace.event("sip", "connect", trace.NO_CALL, tls=not R.USE_LOCAL_UDP)
     # In the executor: in cloud mode the UDP connect() resolves the proxy's
     # name first, a blocking DNS lookup that takes seconds when the network is
     # down (Home Assistant starting before the router), and this runs at every
@@ -421,6 +465,9 @@ async def connect():
         cert_error = None
         for verify in (True, False):
             ctx = await loop.run_in_executor(None, _create_ssl_context, verify)
+            if trace.ON:
+                trace.event("sip", "resolved", trace.NO_CALL, ms=trace.ms_since(started))
+                trace.watch_tls(ctx, started)
             if not verify:
                 _LOGGER.warning(
                     "TLS: certificato del proxy cloud non verificabile (%s). "
@@ -452,6 +499,25 @@ async def connect():
                 break
         if writer is None:
             raise ConnectionError(f"Nessun proxy SIP cloud raggiungibile: {last_err}")
+        if trace.ON:
+            trace.event("sip", "tls_connected", trace.NO_CALL, ms=trace.ms_since(started))
+        # Disable Nagle on the cloud SIP TLS socket so back-to-back small SIP
+        # writes (ACK + INFO, 200 OK + INFO) leave immediately without a 40 ms
+        # Nagle/Delayed-ACK stall. Cloud TLS only; local UDP uses datagrams.
+        get_extra = getattr(writer, "get_extra_info", None)
+        sock = get_extra("socket") if get_extra else None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # A connection that died without a FIN or RST (router reboot, NAT
+            # entry gone) still accepts writes: the kernel queues them and
+            # retransmits for ~15 minutes, so the CRLF keepalive "succeeded" and
+            # only the next REGISTER timeout, up to two minutes later, noticed.
+            # Now the kernel fails the socket when data stays unacknowledged
+            # this long, and the reader reconnects. Linux only (hasattr).
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, TLS_USER_TIMEOUT_MS)
         # Keep the existing lock across reconnects so tasks currently inside
         # `async with lock:` still serialize with newly arriving sends.
         if lock is None:
@@ -461,6 +527,7 @@ async def connect():
             _LOGGER.warning(
                 "SIP TLS connected WITHOUT certificate verification (%s): the "
                 "link is encrypted but the proxy is not authenticated", cert_error)
+        _tls_connected_at = time.monotonic()
         _LOGGER.info("SIP TLS connected")
 
 
@@ -501,12 +568,17 @@ def reset_state() -> None:
     transport is closed and forgotten, and whoever still waits for a response
     is woken with _CANCEL instead of waiting for a queue nobody fills.
     """
-    global _last_sweep, _proxy_challenge, lock
+    global _last_sweep, _proxy_challenge, lock, _answering_cid, _pending_ack_sdp
     global _keyframe_lock, _state_change_callback, reader, writer, _udp_sock
     _keyframe_lock = asyncio.Lock()  # never bound to the old event loop
     lock = asyncio.Lock()
-    global granted_expiry, registered_at, last_register_code
+    _answering_cid = None
+    _pending_ack_sdp = None
+    global granted_expiry, registered_at, last_register_code, _tls_connected_at, _local_hangup
+    _tls_connected_at = None
+    _local_hangup = False
     cancel_reconnect()
+    _cancel_call_media_watchdog()
     for task in list(_background):
         task.cancel()
     _background.clear()
@@ -543,12 +615,33 @@ def reset_state() -> None:
     DEVICES.forget_bindings()
 
 
+# A cloud connection up at least this long was a good one: its first reconnect
+# attempt goes out after RECONNECT_FAST_S instead of 2 s.
+RECONNECT_STABLE_S = 30.0
+RECONNECT_FAST_S = 0.1
+
+
 async def _reconnect():
-    """Reconnect / re-register with exponential backoff."""
+    """Reconnect / re-register with exponential backoff.
+
+    Cloud only: when a connection that had held for RECONNECT_STABLE_S drops,
+    the first attempt is almost immediate. Until we are registered again no
+    ring arrives and no view can call. The 2 s are for a link that flaps, and
+    one that drops again within RECONNECT_STABLE_S still gets them. Local UDP
+    has no connection to lose: its delays are unchanged."""
+    global _tls_connected_at
     _set_registered(False)
-    delays = [2, 4, 8, 16, 32]
+    delays: list[float] = [2, 4, 8, 16, 32]
+    if not R.USE_LOCAL_UDP:
+        # Once per connection: if all the attempts fail, the next round has no
+        # connection behind it and starts from 2 s again.
+        up_since, _tls_connected_at = _tls_connected_at, None
+        if up_since is not None and time.monotonic() - up_since >= RECONNECT_STABLE_S:
+            delays[0] = RECONNECT_FAST_S
     for attempt, delay in enumerate(delays, 1):
-        _LOGGER.warning("SIP reconnect attempt %d/%d in %ds...", attempt, len(delays), delay)
+        if trace.ON:
+            trace.event("sip", "reconnect", trace.NO_CALL, attempt=attempt, wait_ms=delay * 1000)
+        _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
         try:
             if R.USE_LOCAL_UDP:
@@ -564,6 +657,8 @@ async def _reconnect():
                 _LOGGER.info("SIP reconnected, re-registering...")
                 ok = await do_register()
             if ok:
+                if trace.ON:
+                    trace.event("sip", "reconnected", trace.NO_CALL, attempt=attempt)
                 return True
         except Exception as e:
             _LOGGER.error("Reconnect attempt %d failed: %s", attempt, e)
@@ -571,22 +666,128 @@ async def _reconnect():
     return False
 
 
+# Maximum time a cloud TLS SIP write (lock acquisition + socket drain) may block
+# before treating the connection as wedged/half-open and triggering recovery.
+# Local UDP sends are non-blocking datagrams and keep their existing retransmit path.
+TLS_WRITE_TIMEOUT_S = 4.0
+
+# Optional per-transaction absolute loop-time deadline propagated from
+# _send_request() into send() without altering send(msg)'s 1-argument signature.
+_tls_write_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "vimar_tls_write_deadline", default=None,
+)
+
+
+class TLSWriteNotSentError(ConnectionError):
+    """Cloud TLS write failed before any bytes were submitted to the transport."""
+
+
+class TLSWriteLockTimeoutError(TLSWriteNotSentError, TimeoutError):
+    """Cloud TLS lock acquisition timed out before any bytes were submitted."""
+
+
+class TLSWriteUncertainError(ConnectionError):
+    """Cloud TLS write failed after bytes were submitted to the transport, so
+    delivery to the SIP proxy is uncertain (must not auto-retry side effects)."""
+
+
+class TLSWriteTimeoutError(TLSWriteUncertainError, TimeoutError):
+    """Cloud TLS drain timed out after bytes were submitted to the transport."""
+
+
+def _fail_tls_writer(failed_writer, *, trigger_reconnect: bool = True) -> None:
+    """Close a stalled or broken cloud TLS writer without touching a newer
+    connection that may already have replaced it, wake pending SIP transactions,
+    and schedule coalesced reconnect."""
+    if R.USE_LOCAL_UDP or failed_writer is None or failed_writer is not writer:
+        return
+    _set_registered(False)
+    try:
+        failed_writer.close()
+    except Exception:
+        pass
+    for q in list(pending_responses.values()):
+        q.put_nowait(_CANCEL)
+    if trigger_reconnect and not reconnecting():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _reconnect_started()
+
+
+async def _write_tls_bounded(data: bytes, *, timeout: float | None = None,
+                             trigger_reconnect: bool = True) -> None:
+    """Acquire the shared SIP lock and drain ``data`` onto the cloud TLS writer
+    within a hard deadline so a half-open socket can never defeat transaction
+    timeouts or freeze the reader's CRLF keepalive.
+
+    Binds the write to the ``writer`` instance active at entry so a queued
+    request never migrates onto a replacement TLS connection after lock
+    contention, and distinguishes pre-write failures (TLSWriteNotSentError)
+    from post-write uncertain delivery failures (TLSWriteUncertainError)."""
+    loop = asyncio.get_running_loop()
+    if timeout is None:
+        deadline_hint = _tls_write_deadline.get()
+        if deadline_hint is not None:
+            timeout = max(0.05, deadline_hint - loop.time())
+    budget = TLS_WRITE_TIMEOUT_S if timeout is None else max(0.05, min(TLS_WRITE_TIMEOUT_S, timeout))
+    deadline = loop.time() + budget
+    initial_writer = writer
+    if initial_writer is None:
+        raise TLSWriteNotSentError("SIP TLS writer not connected")
+    acquired = False
+    wrote = False
+    try:
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=max(0.01, deadline - loop.time()))
+        except TimeoutError as err:
+            _fail_tls_writer(initial_writer, trigger_reconnect=trigger_reconnect)
+            raise TLSWriteLockTimeoutError("SIP TLS lock timed out before write") from err
+        acquired = True
+        if writer is None or writer is not initial_writer:
+            # Connection was replaced while this write waited for the lock:
+            # reject without writing to or closing the healthy replacement.
+            raise TLSWriteNotSentError("SIP TLS connection replaced while write was queued")
+        is_closing = getattr(initial_writer, "is_closing", None)
+        if callable(is_closing) and is_closing():
+            _fail_tls_writer(initial_writer, trigger_reconnect=trigger_reconnect)
+            raise TLSWriteNotSentError("SIP TLS writer already closing")
+        wrote = True
+        initial_writer.write(data)
+        await asyncio.wait_for(initial_writer.drain(), timeout=max(0.01, deadline - loop.time()))
+    except TLSWriteNotSentError:
+        raise
+    except TimeoutError as err:
+        _fail_tls_writer(initial_writer, trigger_reconnect=trigger_reconnect)
+        raise TLSWriteTimeoutError("SIP TLS drain timed out after write") from err
+    except (OSError, ConnectionError) as err:
+        _fail_tls_writer(initial_writer, trigger_reconnect=trigger_reconnect)
+        if wrote:
+            raise TLSWriteUncertainError(f"SIP TLS write uncertain after submit: {err}") from err
+        raise TLSWriteNotSentError(f"SIP TLS write failed before submit: {err}") from err
+    finally:
+        if acquired:
+            lock.release()
+
+
 async def send(msg: str):
     first_line = msg.split("\r\n", 1)[0]
     _LOGGER.debug("[SIP >>>] %s", first_line)
     _log_full(">>>", msg)
+    started = time.monotonic() if trace.ON else 0.0
     try:
         if R.USE_LOCAL_UDP:
             loop = asyncio.get_running_loop()
             async with lock:
                 await loop.sock_sendto(_udp_sock, msg.encode(), _udp_target)
         else:
-            async with lock:
-                writer.write(msg.encode())
-                await writer.drain()
+            await _write_tls_bounded(msg.encode(), trigger_reconnect=True)
     except Exception as e:
         _LOGGER.error("[SIP >>>] send failed: %s", e)
         raise
+    if trace.ON:
+        trace.sip_tx(msg, started or time.monotonic())
 
 
 # ─── Rilevamento modello dal SIP ────────────────────────────────────────────
@@ -671,6 +872,8 @@ async def _dispatch_message(raw: str):
     cid = _call_id(hdrs)
     _LOGGER.debug("[SIP <<<] %s", first)
     _log_full("<<<", raw)
+    if trace.ON:
+        trace.sip_rx(kind, hdrs)
     _learn_peer(hdrs, first)
 
     if isinstance(kind, int):
@@ -859,12 +1062,10 @@ async def reader_task():
                 rest = b""
             buf = rest
         except TimeoutError:
-            # Send CRLF keepalive (RFC 5626) to prevent proxy from
-            # considering TLS connection stale
+            # Send CRLF keepalive (RFC 5626) with a hard write deadline so a
+            # wedged TLS socket immediately fails keepalive and reconnects.
             try:
-                async with lock:
-                    writer.write(b"\r\n\r\n")
-                    await writer.drain()
+                await _write_tls_bounded(b"\r\n\r\n", trigger_reconnect=False)
             except Exception:
                 _LOGGER.warning("CRLF keepalive failed, reconnecting...")
                 await _reconnect_from_reader()
@@ -874,9 +1075,15 @@ async def reader_task():
             raise
         except Exception as e:
             _LOGGER.error("SIP reader error: %s, reconnecting...", e)
+            old = reader
             await _reconnect_from_reader()
             buf = b""
-            await asyncio.sleep(2)
+            # The pause is against spinning on a dead connection. On a new one
+            # it only kept us from reading the answer to the REGISTER that
+            # _reconnect() has just sent: a dropped link (RST, TCP_USER_TIMEOUT)
+            # came back 2 s later than one closed by the server.
+            if reader is old:
+                await asyncio.sleep(2)
             continue
 
 
@@ -942,7 +1149,14 @@ async def _send_request(msg: str, cid: str, timeout: float = 15,
     next_tx = loop.time() + interval
     results: list[str] = []
     try:
-        await send(msg)  # anche un invio fallito toglie la coda (finally)
+        if R.USE_LOCAL_UDP:
+            await send(msg)  # anche un invio fallito toglie la coda (finally)
+        else:
+            deadline_tok = _tls_write_deadline.set(deadline)
+            try:
+                await send(msg)
+            finally:
+                _tls_write_deadline.reset(deadline_tok)
         if on_sent:
             on_sent()
         # Coda tolta da altri: BYE incrociati, handle_incoming_bye ha chiuso il dialogo e
@@ -1227,7 +1441,27 @@ async def send_message(target_uri, body_text, extra_headers=None, timeout=15):
               f"Content-Length: {_clen(body_text)}\r\n\r\n{body_text}")
         return m
 
-    for r in await _send_request(_msg(seq=_next_cseq()), cid, timeout=timeout):
+    # On cloud TLS, pre-authenticate outgoing MESSAGE (gate open, status) with
+    # the cached proxy challenge so Flexisip accepts on try 1 instead of adding
+    # a 65-130 ms 407 round trip. Strictly cloud-only per AGENTS.md; a stale
+    # nonce still falls back to the 407 retry loop below.
+    init_auth = (
+        _make_auth("MESSAGE", target_uri, _proxy_challenge)
+        if not R.USE_LOCAL_UDP and _proxy_challenge else None
+    )
+    try:
+        first_answers = await _send_request(_msg(auth=init_auth, seq=_next_cseq()), cid, timeout=timeout)
+    except TLSWriteNotSentError:
+        raise
+    except OSError as e:
+        if not R.USE_LOCAL_UDP and (init_auth or isinstance(e, TLSWriteUncertainError)):
+            # Either the cloud MESSAGE was pre-authenticated (so delivery is
+            # uncertain on any transport error) or bytes were already submitted
+            # to the TLS writer before drain failed/timed out: return code=None
+            # so hub._door_message() reports DOOR_UNCONFIRMED without retrying.
+            return False, f"Send failed after write: {e}", None
+        raise
+    for r in first_answers:
         code, hdrs, *_ = _parse(r)
         _LOGGER.info("do_system_message: response %s for %s", code, target_uri)
         if code and code < 200:
@@ -1274,7 +1508,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     if not registered:
         _LOGGER.error("do_call: NOT registered")
         return False, "Non registrato"
-    if in_call or calling:
+    if in_call or calling or answering():
         _LOGGER.error("do_call: already in call/calling")
         return False, "Già in chiamata"
     if ringing():
@@ -1287,6 +1521,8 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     ftag = _gen("")
     cid = _gen("call-")
     sdp = build_sdp()
+    if trace.ON:
+        trace.call_start(cid, incoming=False)
     call_state["call_id"] = cid
     call_state["from_tag"] = ftag
     call_state["original_target"] = target_uri
@@ -1396,7 +1632,17 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
             pending_responses.pop(cid, None)
 
     try:
-        await _invite()
+        # On cloud TLS, pre-authenticate outgoing INVITE with the cached proxy
+        # challenge (matching INFO and BYE) to eliminate an unnecessary 407 RTT
+        # (~65-130 ms on every outgoing view). Keep auth_tries = 0 so an expired
+        # nonce still retries cleanly on 407. Strictly cloud-only per AGENTS.md.
+        if not R.USE_LOCAL_UDP and _proxy_challenge:
+            await _invite(
+                _make_auth("INVITE", target_uri, _proxy_challenge),
+                auth_hdr="Proxy-Authorization",
+            )
+        else:
+            await _invite()
         await broadcast("log", "INVITE inviato...")
         if not calling and q.empty():
             await _cancel()
@@ -1524,6 +1770,9 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
 
                 _set_in_call(True)
                 _set_calling(False)
+                if trace.ON:
+                    trace.event("call", "connected", trace.ref_of(cid))
+                _start_call_media_watchdog(cid)
                 await broadcast("call_started", "Connesso!")
                 # Request keyframe immediately — best-effort optimization after
                 # connection: a send failure here must not turn a connected call
@@ -1841,20 +2090,37 @@ async def _send_authenticated_bye(
         _peer_closed_cids.discard(cid)
 
 
+_local_hangup = False
+
+
+def local_hangup() -> bool:
+    """True while do_hangup() is ending the current call locally."""
+    return _local_hangup
+
+
 async def do_hangup(on_local_end=None):
     """End the call: at once locally, then wait for the BYE's answer.
 
     on_local_end: called once the call has ended locally (media off,
     call_ended broadcast) and the BYE has left, before that wait.
     """
+    global _local_hangup
     if calling and (q := pending_responses.get(call_state["call_id"])):
         # "Annulla" mentre la targa squilla: do_call manda il CANCEL ed esce. Fino
         # alla 1.0.9 do_call restava in attesa e, al 200 OK, la chiamata partiva
         # lo stesso dopo il riaggancio.
         q.put_nowait(_CANCEL)
-    _set_calling(False)
-    if not in_call or not call_state["call_id"]:
-        _set_in_call(False)
+    _local_hangup = True
+    try:
+        _set_calling(False)
+        if not in_call or not call_state["call_id"]:
+            _set_in_call(False)
+            local_only = True
+        else:
+            local_only = False
+    finally:
+        _local_hangup = False
+    if local_only:
         if not ringing():  # non spegnere l'anteprima di uno squillo
             await media.stop_media()
         await broadcast("call_ended", "Chiamata terminata")
@@ -1881,17 +2147,25 @@ async def do_hangup(on_local_end=None):
     # risposta, e sul cloud un BYE non autenticato o senza risposta teneva la card
     # "in chiamata" per 5 s. call_state resta finché il BYE finisce, così un BYE
     # incrociato della targa trova ancora il dialogo (200, non 481).
-    _set_in_call(False)
-    await media.stop_media()
-    await broadcast("call_ended", "Chiamata terminata")
-    await _send_authenticated_bye(cid, target_uri, route, to_hdr, from_hdr, on_sent=on_local_end)
-    if call_state["call_id"] == cid:
-        # Altrimenti BYE incrociati: handle_incoming_bye ha già ripulito, o è già
-        # arrivato altro (l'anteprima di uno squillo, un'altra chiamata).
-        _clear_call_state()
+    _local_hangup = True
+    try:
+        _set_in_call(False)
+    finally:
+        _local_hangup = False
+    _cancel_call_media_watchdog()
+    try:
+        await media.stop_media()
+        await broadcast("call_ended", "Chiamata terminata")
+        await _send_authenticated_bye(cid, target_uri, route, to_hdr, from_hdr, on_sent=on_local_end)
+    finally:
+        if call_state["call_id"] == cid:
+            # Altrimenti BYE incrociati: handle_incoming_bye ha già ripulito, o è già
+            # arrivato altro (l'anteprima di uno squillo, un'altra chiamata).
+            _clear_call_state()
 
 
 def _clear_call_state() -> None:
+    _cancel_call_media_watchdog()
     call_state.update(call_id=None, from_tag=None, to_tag=None, remote_contact=None,
                       remote_sdp=None, original_target=None, route_set=None, local_sdp=None,
                       silence_limit=None, incoming=None, info_unsupported=False)
@@ -1992,8 +2266,9 @@ async def handle_incoming_invite(raw):
             # the media already sends with stay: a new key in the answer and
             # the old one in srtp_tx would make our audio undecryptable.
             sdp = call_state["local_sdp"] = build_sdp(remote, reuse_keys=True)
-        await send(f"SIP/2.0 200 OK\r\n{via_block}To: {to_hdr}\r\nFrom: {from_hdr}\r\n"
-                   f"Call-ID: {cid}\r\nCSeq: {cseq}\r\nContact: {_simple_contact()}\r\n"
+        rr = _rr_block(_route_set(hdrs))
+        await send(f"SIP/2.0 200 OK\r\n{via_block}{rr}To: {to_hdr}\r\nFrom: {from_hdr}\r\n"
+                   f"Call-ID: {cid}\r\nCSeq: {cseq}\r\nContact: {_dialog_contact()}\r\n"
                    f"Content-Type: application/sdp\r\n"
                    f"Content-Length: {_clen(sdp)}\r\n\r\n{sdp}")
         rekeyed = keys != (SDP._local_crypto_key, SDP._local_video_crypto_key)
@@ -2038,7 +2313,43 @@ async def handle_incoming_invite(raw):
             await send(resp)
         return
 
-    if ringing() or in_call or calling:
+    if not R.USE_LOCAL_UDP and in_call and not calling and not ringing():
+        # Cloud-only belt-and-suspenders recovery when a remote BYE was lost on
+        # the cloud relay: a single-bus Vimar panel cannot be talking to us AND
+        # originating a brand-new INVITE at the same time. Only preempt when
+        # the incoming caller matches the active call's panel AND RTP has
+        # already flowed and been completely dead for >= DEAD_CALL_PREEMPT_S
+        # (never trips on echoes of a live outgoing call or a second panel on a
+        # multi-entrance gateway). Left off on local UDP to avoid changing LAN
+        # panel behavior without 40507 hardware testing.
+        incoming_panel = media.panel_id(_angle_uri(from_hdr))
+        active_panel = media.panel_id(call_state.get("original_target"))
+        rx_age = media.last_rx_age()
+        if (incoming_panel and incoming_panel == active_panel
+                and rx_age is not None and rx_age >= DEAD_CALL_PREEMPT_S):
+            _LOGGER.warning(
+                "New INVITE from same panel %s while active call %s has had "
+                "no RTP for %.1f s: closing dead call and accepting ring",
+                incoming_panel, (call_state.get("call_id") or "")[:24], rx_age,
+            )
+            _set_in_call(False)
+            _clear_call_state()
+            # Ours before the first await: the relay's second branch comes a few
+            # ms later and must find the ring taken (482), not take it itself.
+            pending_incoming.update(cid=cid, branch=_via_branch(hdrs), resp=None,
+                                    cancelled=False, cancelled_elsewhere=False)
+            await media.stop_media()
+            await broadcast("call_ended", "Chiamata terminata (nessun media)")
+            if pending_incoming["cid"] == cid and pending_incoming["cancelled"]:
+                _LOGGER.info("Ring %s cancelled while the dead call was closing", cid[:24])
+                resp = (f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
+                        f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
+                        f"Content-Length: 0\r\n\r\n")
+                pending_incoming["resp"] = resp
+                await send(resp)
+                return
+
+    if ringing() or answering() or in_call or calling:
         # Occupato (un'altra targa mentre questa squilla, o durante una chiamata):
         # 486 e basta. Prima sovrascriveva lo squillo in corso (che restava senza
         # risposta finale) e, in chiamata, finiva in un 603: un 6xx fa annullare al
@@ -2055,6 +2366,8 @@ async def handle_incoming_invite(raw):
     caller_uri = _angle_uri(from_hdr)
 
     _LOGGER.info("Incoming INVITE from %s", caller_uri)
+    if trace.ON:
+        trace.call_start(cid, incoming=True)
 
     my_tag = _gen("")
 
@@ -2066,15 +2379,16 @@ async def handle_incoming_invite(raw):
         cseq=cseq, via_block=via_block, my_tag=my_tag,
         caller_uri=caller_uri, caller_tag=caller_tag, body=body,
         sdp=None, early=False, info_unsupported=False,
-        cancelled=False, cancelled_elsewhere=False,
+        cancelled=False, cancelled_elsewhere=False, peer_ended=False,
         # RFC 3261 §12.1.1 (UAS): remote target = Contact dell'INVITE, route set =
         # i suoi Record-Route nell'ordine in cui stanno.
         contact=_contact_uri(hdrs) or caller_uri, route_set=_route_set(hdrs),
     )
 
-    head = (f"{via_block}To: {to_hdr};tag={my_tag}\r\nFrom: {from_hdr}\r\n"
+    rr = _rr_block(pending_incoming["route_set"])
+    head = (f"{via_block}{rr}To: {to_hdr};tag={my_tag}\r\nFrom: {from_hdr}\r\n"
             f"Call-ID: {cid}\r\nCSeq: {cseq}\r\n"
-            f"Contact: {_simple_contact()}\r\n")
+            f"Contact: {_dialog_contact()}\r\n")
     if body and not (in_call or calling):
         # Early media: 183 con il nostro SDP → la targa manda il video già
         # durante lo squillo (l'"anteprima" dell'app VIEW), senza rispondere.
@@ -2139,6 +2453,8 @@ async def handle_incoming_invite(raw):
     # CANCEL perso (UDP, riavvio del PBX): l'anteprima non deve restare accesa per sempre.
     pending_incoming["timer"] = asyncio.get_running_loop().call_later(
         RING_MAX_S, lambda: _spawn(_ring_timeout(cid), "Ring timeout failed"))
+    if trace.ON:
+        trace.event("call", "ring", trace.ref_of(cid))
     await broadcast("ring", f"Chiamata da: {caller_uri}")
 
 
@@ -2193,6 +2509,115 @@ def _rx_packets() -> int:
     return sum(p.pkt_count for p in (media.audio_proto, media.video_proto) if p is not None)
 
 
+# Active-call RTP inactivity watchdog: if a call already received RTP from the
+# panel and then receives zero audio AND zero video packets for CALL_MEDIA_GAP_S,
+# the panel already hung up and its BYE was lost (e.g. cloud relay drop).
+# Preempt threshold when the SAME panel sends a brand-new INVITE while media on
+# the current dialog is dead.
+CALL_MEDIA_POLL_S = 1.0
+CALL_MEDIA_GAP_S = 8.0
+# Cloud-only deadline when a confirmed call with negotiated receive media never
+# receives its first RTP packet (avoids waiting for the 300 s hub safety cap).
+CALL_FIRST_MEDIA_TIMEOUT_S = 15.0
+DEAD_CALL_PREEMPT_S = 1.0
+_call_media_task: asyncio.Task | None = None
+
+
+def _has_negotiated_rx_media(remote_sdp: dict | None) -> bool:
+    """Whether ``remote_sdp`` negotiated at least one active, non-refused
+    stream that should deliver RTP to us (port > 0, refused is falsy, and
+    remote direction neither inactive nor recvonly)."""
+    if not isinstance(remote_sdp, dict):
+        return False
+    for kind in ("audio", "video"):
+        section = remote_sdp.get(kind)
+        if (
+            isinstance(section, dict)
+            and not section.get("refused")
+            and (section.get("port") or 0) > 0
+        ):
+            direction = (section.get("dir") or "sendrecv").lower()
+            if direction not in ("inactive", "recvonly"):
+                return True
+    return False
+
+
+def _cancel_call_media_watchdog() -> None:
+    global _call_media_task
+    task, _call_media_task = _call_media_task, None
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    # Never cancel ourselves when the watchdog itself is running do_hangup(),
+    # otherwise the next suspending await (media.stop_media / BYE) raises
+    # CancelledError and leaves dialog teardown incomplete.
+    if task is not None and task is not current and not task.done():
+        task.cancel()
+
+
+def _start_call_media_watchdog(cid: str) -> None:
+    global _call_media_task
+    _cancel_call_media_watchdog()
+    if R.USE_LOCAL_UDP:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _call_media_task = _spawn(_watch_call_media(cid), "Call media watchdog failed")
+
+
+async def _watch_call_media(cid: str) -> None:
+    """Cloud-only active-call media watchdog: closes a call if panel RTP starts
+    flowing and then stops dead for CALL_MEDIA_GAP_S (preventing a lost cloud
+    BYE from leaving HA stuck in_call=True), if negotiated receive media never
+    arrives within CALL_FIRST_MEDIA_TIMEOUT_S, or if an offerless incoming
+    cloud INVITE never receives its ACK SDP within CALL_FIRST_MEDIA_TIMEOUT_S."""
+    if R.USE_LOCAL_UDP:
+        return
+    ack_wait = 0.0
+    last, quiet, no_media = _rx_packets(), 0.0, 0.0
+    try:
+        while in_call and call_state.get("call_id") == cid:
+            await asyncio.sleep(CALL_MEDIA_POLL_S)
+            if not in_call or call_state.get("call_id") != cid:
+                return
+            if (call_state.get("incoming")
+                    and call_state.get("remote_sdp") is None):
+                ack_wait += CALL_MEDIA_POLL_S
+                if ack_wait >= CALL_FIRST_MEDIA_TIMEOUT_S:
+                    _LOGGER.warning("Missing delayed-offer ACK SDP, closing cloud call")
+                    await do_hangup()
+                    return
+                continue
+            n = _rx_packets()
+            if n == 0:
+                quiet = 0.0
+                if _has_negotiated_rx_media(call_state.get("remote_sdp")):
+                    no_media += CALL_MEDIA_POLL_S
+                    if no_media >= CALL_FIRST_MEDIA_TIMEOUT_S and in_call and call_state.get("call_id") == cid:
+                        _LOGGER.warning(
+                            "No call media received within %.0f s (cid=%s): closing dead cloud call",
+                            no_media, cid[:24],
+                        )
+                        await do_hangup()
+                        return
+            else:
+                no_media = 0.0
+                quiet = quiet + CALL_MEDIA_POLL_S if n == last else 0.0
+                if quiet >= CALL_MEDIA_GAP_S and in_call and call_state.get("call_id") == cid:
+                    _LOGGER.warning(
+                        "Call media stopped for %.0f s (cid=%s): closing dead call",
+                        quiet, cid[:24],
+                    )
+                    await do_hangup()
+                    return
+            last = n
+    except asyncio.CancelledError:
+        pass
+
+
 async def _watch_ring_media(cid) -> None:
     """End the ring when the panel's preview stops: that is the panel giving up.
     Armed only once some RTP arrived, so a panel that sends no preview keeps
@@ -2209,7 +2634,18 @@ async def _watch_ring_media(cid) -> None:
             return
 
 
+_answering_cid: str | None = None
+_pending_ack_sdp: tuple[str, str] | None = None
+
+
+def answering(cid: str | None = None) -> bool:
+    """True while do_answer_incoming() is sending 200 OK for an incoming ring
+    (bridging the transient window after _close_ring() and before in_call=True)."""
+    return bool(_answering_cid) and (cid is None or _answering_cid == cid)
+
+
 async def do_answer_incoming():
+    global _answering_cid, _pending_ack_sdp
     if not ringing():
         return False, "Nessuna chiamata in arrivo"
 
@@ -2217,107 +2653,143 @@ async def do_answer_incoming():
     # ravvicinate (timer del messaggio + "Rispondi") non mandano due 200 OK.
     p = dict(pending_incoming)
     _close_ring()
-    remote = None
-    if p["body"]:
-        try:
-            remote = _remote_media(p["body"])
-        except ValueError as e:
-            # SDP inaccettabile (UDP locale, media fuori LAN): 488 e niente chiamata.
-            # Prima il 200 OK partiva e la chiamata restava in piedi senza media.
-            _LOGGER.error("Risposta rifiutata: %s", e)
-            with contextlib.suppress(Exception):
-                await send(_final(p, "488 Not Acceptable Here"))
-            await _end_ring()
-            await broadcast("ring_ended", "SDP rifiutato")
-            return False, "SDP rifiutato"
-    # con early media: stesso SDP/chiavi del 183
-    sdp = p["sdp"] or build_sdp(parse_sdp(p["body"]) if p.get("body") else None)
-    resp = (
-        f"SIP/2.0 200 OK\r\n"
-        f"{p['via_block']}To: {p['to_hdr']};tag={p['my_tag']}\r\nFrom: {p['from_hdr']}\r\n"
-        f"Call-ID: {p['cid']}\r\nCSeq: {p['cseq']}\r\n"
-        f"Contact: {_simple_contact()}\r\n"
-        f"Content-Type: application/sdp\r\n"
-        f"Content-Length: {_clen(sdp)}\r\n\r\n{sdp}")
-    pending_incoming["resp"] = resp  # per le ritrasmissioni dell'INVITE
-
-    # Il 200 parte una volta e la chiamata non dipende dall'ACK: sul relay cloud
-    # Vimar l'ACK del nostro 200 non arriva MAI, anche a chiamata perfetta (m4r1k,
-    # 40517, 28/09). Un «niente ACK → BYE» (Timer H) chiuderebbe ogni chiamata
-    # cloud dopo ~32 s; su UDP l'INVITE ritrasmesso riceve di nuovo `resp`.
+    _answering_cid = p["cid"]
+    _pending_ack_sdp = None
+    if trace.ON:
+        trace.event("call", "answer", trace.ref_of(p["cid"]))
     try:
-        await send(resp)
-    except Exception as e:  # connessione caduta: niente chiamata, niente anteprima orfana
-        if p["early"]:
-            await media.stop_media()
-        # Lo squillo è chiuso: senza ring_ended l'hub resta "in squillo" e il prossimo
-        # non lancia evento né webhook.
-        await broadcast("ring_ended", "Risposta non inviata")
-        return False, f"Risposta non inviata: {e}"
-
-    if pending_incoming.get("cid") == p["cid"] and pending_incoming.get("cancelled"):
-        # Glare race: CANCEL arrived on our exact branch while send(200 OK)
-        # awaited. Never enter in_call; tear down early media, send a BYE in
-        # case the remote side accepted our crossed 200 OK, and tell the hub so
-        # RING_ELSEWHERE_SETTLE arms when cause=200 was present.
-        elsewhere = bool(pending_incoming.get("cancelled_elsewhere"))
-        _LOGGER.info("Incoming CANCEL crossed our 200 OK in flight (cid=%s, elsewhere=%s)",
-                     p["cid"][:24], elsewhere)
-        if p["early"]:
-            await media.stop_media()
-        target_uri, route = _dialog_target(
-            p["contact"] or p["caller_uri"], p["caller_uri"], p["route_set"])
-        to_hdr = f"<{p['caller_uri']}>" + (f";tag={p['caller_tag']}" if p["caller_tag"] else "")
-        from_hdr = f"<sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={p['my_tag']}"
-        _spawn(
-            _send_authenticated_bye(p["cid"], target_uri, route, to_hdr, from_hdr),
-            "Crossed 200 OK BYE failed",
-        )
-        msg = ANSWERED_ELSEWHERE if elsewhere else "Chiamata cancellata"
-        await broadcast("ring_ended", msg)
-        return False, msg
-
-    _set_in_call(True)
-    call_state["call_id"] = p["cid"]
-    call_state["from_tag"] = p["my_tag"]
-    call_state["to_tag"] = p["caller_tag"]
-    call_state["remote_contact"] = p["contact"] or p["caller_uri"]
-    call_state["route_set"] = p["route_set"]
-    # Per il BYE (do_hangup) di una chiamata IN ARRIVO: il To: deve puntare al
-    # CHIAMANTE, non alla targa di default (R.INTERCOM).
-    call_state["original_target"] = p["caller_uri"]
-    call_state["local_sdp"] = sdp
-    call_state["remote_sdp"] = None  # senza offerta nell'INVITE arriva con l'ACK
-    call_state["incoming"] = True
-    call_state["info_unsupported"] = False
-
-    if remote:
-        call_state["remote_sdp"] = remote
-        _LOGGER.info("Answer SDP: audio=%s video=%s", _loggable(remote.get('audio')),
-                     _loggable(remote.get('video')))
-        # Con early media il flusso è già aperto, salvo che qualcosa l'abbia chiuso.
-        # The early media may be audio only: either line being open counts.
-        early_open = any(proto is not None and proto.remote_addr
-                         for proto in (media.audio_proto, media.video_proto))
-        if not (p["early"] and early_open):
+        remote = None
+        if p["body"]:
             try:
-                await media.setup_media(remote, SDP._local_crypto_key, SDP._local_video_crypto_key)
-            except Exception:
-                # 200 OK already left and in_call is True, so leaving this
-                # unhandled would skip call_started (no 5-min hub safety timer)
-                # and leave an untimed active call with broken media.
-                _LOGGER.exception("Media setup failed after answering 200 OK: hanging up")
-                await do_hangup()
-                return False, "Media non avviato"
-        else:
-            media.enable_tx()  # l'anteprima riceveva soltanto
+                remote = _remote_media(p["body"])
+            except ValueError as e:
+                # SDP inaccettabile (UDP locale, media fuori LAN): 488 e niente chiamata.
+                # Prima il 200 OK partiva e la chiamata restava in piedi senza media.
+                _LOGGER.error("Risposta rifiutata: %s", e)
+                with contextlib.suppress(Exception):
+                    await send(_final(p, "488 Not Acceptable Here"))
+                await _end_ring()
+                await broadcast("ring_ended", "SDP rifiutato")
+                return False, "SDP rifiutato"
+        # con early media: stesso SDP/chiavi del 183
+        sdp = p["sdp"] or build_sdp(parse_sdp(p["body"]) if p.get("body") else None)
+        rr = _rr_block(p.get("route_set"))
+        resp = (
+            f"SIP/2.0 200 OK\r\n"
+            f"{p['via_block']}{rr}To: {p['to_hdr']};tag={p['my_tag']}\r\nFrom: {p['from_hdr']}\r\n"
+            f"Call-ID: {p['cid']}\r\nCSeq: {p['cseq']}\r\n"
+            f"Contact: {_dialog_contact()}\r\n"
+            f"Content-Type: application/sdp\r\n"
+            f"Content-Length: {_clen(sdp)}\r\n\r\n{sdp}")
+        pending_incoming["resp"] = resp  # per le ritrasmissioni dell'INVITE
 
-    await broadcast("call_started", "Chiamata attiva!")
-    # Ask for a keyframe without waiting for the INFO's answer: it is a round
-    # trip through the relay (more with a 407), and the caller (a view, the
-    # card's Answer, HomeKit's Talk) would wait for it before anything else.
-    _spawn(send_keyframe_request())
-    return True, "Risposto!"
+        # Il 200 parte una volta e la chiamata non dipende dall'ACK: sul relay cloud
+        # Vimar l'ACK del nostro 200 non arriva MAI, anche a chiamata perfetta (m4r1k,
+        # 40517, 28/09). Un «niente ACK → BYE» (Timer H) chiuderebbe ogni chiamata
+        # cloud dopo ~32 s; su UDP l'INVITE ritrasmesso riceve di nuovo `resp`.
+        try:
+            await send(resp)
+        except Exception as e:  # connessione caduta: niente chiamata, niente anteprima orfana
+            if p["early"]:
+                await media.stop_media()
+            # Lo squillo è chiuso: senza ring_ended l'hub resta "in squillo" e il prossimo
+            # non lancia evento né webhook.
+            await broadcast("ring_ended", "Risposta non inviata")
+            return False, f"Risposta non inviata: {e}"
+
+        if not answering(p["cid"]) or pending_incoming.get("cid") != p["cid"]:
+            return False, "Chiamata terminata"
+        if pending_incoming.get("peer_ended"):
+            if p["early"]:
+                await media.stop_media()
+            await broadcast("ring_ended", "Chiamata terminata")
+            return False, "Chiamata terminata"
+        if pending_incoming.get("cancelled"):
+            # Glare race: CANCEL arrived on our exact branch while send(200 OK)
+            # awaited. Never enter in_call; tear down early media, send a BYE in
+            # case the remote side accepted our crossed 200 OK, and tell the hub so
+            # RING_ELSEWHERE_SETTLE arms when cause=200 was present.
+            elsewhere = bool(pending_incoming.get("cancelled_elsewhere"))
+            _LOGGER.info("Incoming CANCEL crossed our 200 OK in flight (cid=%s, elsewhere=%s)",
+                         p["cid"][:24], elsewhere)
+            if p["early"]:
+                await media.stop_media()
+            target_uri, route = _dialog_target(
+                p["contact"] or p["caller_uri"], p["caller_uri"], p["route_set"])
+            to_hdr = f"<{p['caller_uri']}>" + (f";tag={p['caller_tag']}" if p["caller_tag"] else "")
+            from_hdr = f"<sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={p['my_tag']}"
+            _spawn(
+                _send_authenticated_bye(p["cid"], target_uri, route, to_hdr, from_hdr),
+                "Crossed 200 OK BYE failed",
+            )
+            msg = ANSWERED_ELSEWHERE if elsewhere else "Chiamata cancellata"
+            await broadcast("ring_ended", msg)
+            return False, msg
+
+        _set_in_call(True)
+        call_state["call_id"] = p["cid"]
+        call_state["from_tag"] = p["my_tag"]
+        call_state["to_tag"] = p["caller_tag"]
+        call_state["remote_contact"] = p["contact"] or p["caller_uri"]
+        call_state["route_set"] = p["route_set"]
+        # Per il BYE (do_hangup) di una chiamata IN ARRIVO: il To: deve puntare al
+        # CHIAMANTE, non alla targa di default (R.INTERCOM).
+        call_state["original_target"] = p["caller_uri"]
+        call_state["local_sdp"] = sdp
+        call_state["remote_sdp"] = None  # senza offerta nell'INVITE arriva con l'ACK
+        call_state["incoming"] = True
+        call_state["info_unsupported"] = False
+
+        if not remote and _pending_ack_sdp is not None and _pending_ack_sdp[0] == p["cid"]:
+            # Delayed-offer ACK carrying the panel's SDP arrived while
+            # send(200 OK) was still awaiting drain: consume it right now.
+            ack_body = _pending_ack_sdp[1]
+            _pending_ack_sdp = None
+            try:
+                remote = _remote_media(ack_body)
+            except ValueError as e:
+                _LOGGER.error("Early ACK SDP refused: %s", e)
+                await do_hangup()
+                return False, "SDP rifiutato"
+
+        if remote:
+            call_state["remote_sdp"] = remote
+            _LOGGER.info("Answer SDP: audio=%s video=%s", _loggable(remote.get('audio')),
+                         _loggable(remote.get('video')))
+            # Con early media il flusso è già aperto, salvo che qualcosa l'abbia chiuso.
+            # The early media may be audio only: either line being open counts.
+            early_open = any(proto is not None and proto.remote_addr
+                             for proto in (media.audio_proto, media.video_proto))
+            if not (p["early"] and early_open):
+                try:
+                    await media.setup_media(remote, SDP._local_crypto_key, SDP._local_video_crypto_key)
+                except Exception:
+                    # 200 OK already left and in_call is True, so leaving this
+                    # unhandled would skip call_started (no 5-min hub safety timer)
+                    # and leave an untimed active call with broken media.
+                    _LOGGER.exception("Media setup failed after answering 200 OK: hanging up")
+                    await do_hangup()
+                    return False, "Media non avviato"
+            else:
+                media.enable_tx()  # l'anteprima riceveva soltanto
+
+        # A BYE during asynchronous media setup has already ended this call.
+        if not in_call or call_state["call_id"] != p["cid"]:
+            return False, "Chiamata terminata"
+        _start_call_media_watchdog(p["cid"])
+        if trace.ON:
+            trace.event("call", "connected", trace.ref_of(p["cid"]))
+        await broadcast("call_started", "Chiamata attiva!")
+        # Ask for a keyframe without waiting for the INFO's answer: it is a round
+        # trip through the relay (more with a 407), and the caller (a view, the
+        # card's Answer, HomeKit's Talk) would wait for it before anything else.
+        _spawn(send_keyframe_request())
+        return True, "Risposto!"
+    finally:
+        if _answering_cid == p["cid"]:
+            _answering_cid = None
+        if _pending_ack_sdp is not None and _pending_ack_sdp[0] == p["cid"]:
+            _pending_ack_sdp = None
 
 
 async def do_decline_incoming(reason: str = "603 Decline", *, msg: str = "Squillo rifiutato") -> bool:
@@ -2356,7 +2828,11 @@ async def handle_incoming_bye(raw):
     to_hdr = hdrs.get("to", "")
     cseq = hdrs.get("cseq", "1 BYE")
 
-    if cid != call_state["call_id"]:
+    # Record the peer's hangup before awaiting the reply on the same TLS lock.
+    crossed_answer = answering(cid) and not in_call
+    if crossed_answer:
+        pending_incoming["peer_ended"] = True
+    elif cid != call_state["call_id"]:
         # BYE di un dialogo che non è la nostra chiamata: non chiudere quella attiva.
         await send(
             f"SIP/2.0 481 Call/Transaction Does Not Exist\r\n"
@@ -2371,6 +2847,8 @@ async def handle_incoming_bye(raw):
         f"Call-ID: {cid}\r\nCSeq: {cseq}\r\n"
         f"Content-Length: 0\r\n\r\n")
 
+    if crossed_answer or cid != call_state["call_id"]:
+        return
     _LOGGER.info("BYE dal citofono (call %s) Reason=%s", cid[:24], hdrs.get("reason", "-"))
     if cid in _active_byes:
         _peer_closed_cids.add(cid)
@@ -2559,11 +3037,17 @@ async def _process_request(raw, _fire):
             f"Call-ID: {n_cid}\r\nCSeq: {n_cseq}\r\n"
             f"Content-Length: 0\r\n\r\n")
     elif kind == "ACK":
+        global _pending_ack_sdp
         # Offerta ritardata (INVITE senza SDP): l'offerta era nel nostro 200 OK
         # e la risposta della targa arriva qui. Senza, chiamata muta e senza video.
-        if (body.strip() and in_call and _call_id(hdrs) == call_state["call_id"]
-                and not call_state["remote_sdp"]):
-            _fire(_media_from_ack(body, _call_id(hdrs)), "ACK")
+        ack_cid = _call_id(hdrs)
+        if body.strip():
+            if in_call and ack_cid == call_state["call_id"] and not call_state["remote_sdp"]:
+                _fire(_media_from_ack(body, ack_cid), "ACK")
+            elif _answering_cid == ack_cid and not pending_incoming.get("cancelled"):
+                # Early delayed-offer ACK arrived while send(200 OK) was still
+                # awaiting drain: stash its SDP for do_answer_incoming().
+                _pending_ack_sdp = (ack_cid, body)
     else:
         _LOGGER.debug("Unhandled SIP request: %s", kind)
 

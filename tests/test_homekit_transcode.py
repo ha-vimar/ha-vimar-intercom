@@ -6,6 +6,7 @@ keyframe, the phone has nothing to decode.
 """
 import struct
 
+import pytest
 from harness.homekit import FakeSdpFfmpeg  # noqa: E402
 
 from custom_components.vimar_intercom import homekit_transcode as tc
@@ -15,12 +16,12 @@ def rtp(payload: bytes, seq: int = 1) -> bytes:
     return bytes([0x80, 96]) + struct.pack("!HII", seq, 0, 1) + payload
 
 
-STAP_SPS_PPS = rtp(b"\x78" + b"\x00\x02\x67\x42" + b"\x00\x02\x68\xce")
-IDR_START = rtp(b"\x7c\x85" + b"\xaa" * 20)
-IDR_MID = rtp(b"\x7c\x05" + b"\xbb" * 20)
-IDR_END = rtp(b"\x7c\x45" + b"\xcc" * 20)
-IDR_SINGLE = rtp(b"\x65" + b"\xdd" * 20)
-P_FRAME = rtp(b"\x41" + b"\xee" * 20)
+STAP_SPS_PPS = rtp(b"\x78" + b"\x00\x02\x67\x42" + b"\x00\x02\x68\xce", seq=1)
+IDR_START = rtp(b"\x7c\x85" + b"\xaa" * 20, seq=2)
+IDR_MID = rtp(b"\x7c\x05" + b"\xbb" * 20, seq=3)
+IDR_END = rtp(b"\x7c\x45" + b"\xcc" * 20, seq=4)
+IDR_SINGLE = rtp(b"\x65" + b"\xdd" * 20, seq=5)
+P_FRAME = rtp(b"\x41" + b"\xee" * 20, seq=6)
 
 
 class TestNalTypes:
@@ -76,6 +77,34 @@ class TestEncodedGop:
         g.add(STAP_SPS_PPS)
         g.add(IDR_END)
         assert not g.has_keyframe
+
+    def test_missing_middle_fragment_rejected_and_wrap_accepted(self):
+        """EncodedGop requires contiguous 16-bit sequence numbers, matching
+        timestamp, and matching SSRC across an FU-A IDR."""
+        def pkt(seq, payload, ts=9000, ssrc=1):
+            return bytes([0x80, 96]) + struct.pack("!HII", seq, ts, ssrc) + payload
+
+        # Gap: 100 start, 101 missing, 102 end -> rejected.
+        g = tc.EncodedGop()
+        g.add(STAP_SPS_PPS)
+        g.add(pkt(100, b"\x7c\x85" + b"\xaa" * 10))
+        g.add(pkt(102, b"\x7c\x45" + b"\xcc" * 10))
+        assert not g.has_keyframe
+
+        # Mismatched timestamp -> rejected.
+        g2 = tc.EncodedGop()
+        g2.add(STAP_SPS_PPS)
+        g2.add(pkt(100, b"\x7c\x85" + b"\xaa" * 10, ts=9000))
+        g2.add(pkt(101, b"\x7c\x45" + b"\xcc" * 10, ts=15000))
+        assert not g2.has_keyframe
+
+        # 16-bit wraparound (65534, 65535, 0) -> accepted.
+        g3 = tc.EncodedGop()
+        g3.add(STAP_SPS_PPS)
+        g3.add(pkt(65534, b"\x7c\x85" + b"\xaa" * 10))
+        g3.add(pkt(65535, b"\x7c\x05" + b"\xbb" * 10))
+        g3.add(pkt(0, b"\x7c\x45" + b"\xcc" * 10))
+        assert g3.has_keyframe
 
 
 def test_the_panel_video_is_read_on_loopback_from_a_private_sdp(monkeypatch, assert_private_mode):
@@ -420,8 +449,16 @@ def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monke
     x264 = args[args.index("-x264-params") + 1]
     assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
     vf = args[args.index("-vf") + 1]
-    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.95/20)'" in vf
+    assert (
+        "select='if(eq(n,0)+lt(t,ld(0)-1),st(0,t+1/20)*0+1,"
+        "if(gte(t,ld(0)-0.5/20),st(0,max(t,ld(0))+1/20)*0+1,0))'"
+    ) in vf
     assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
+    mjpeg_i = args.index("mjpeg")
+    mjpeg_tail = args[mjpeg_i:]
+    assert "-strict" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-strict") + 1] == "unofficial"
+    assert "-threads" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-threads") + 1] == "1"
+    assert "-flush_packets" in mjpeg_tail and mjpeg_tail[mjpeg_tail.index("-flush_packets") + 1] == "1"
 
 
 def test_transcoder_normalizes_pt_and_ssrc_and_shifts_prefix_seq():
@@ -461,9 +498,9 @@ def test_transcoder_start_stops_proc_on_bind_timeout_and_cleans_sdp_on_cancel(mo
             super().__init__()
             self.stopped = False
 
-        def terminate(self):
+        def kill(self):    # SIGKILL: there is no file to finish
             self.stopped = True
-            super().terminate()
+            super().kill()
 
     proc = HungProc()
 
@@ -776,3 +813,511 @@ def test_transcoder_stall_and_delayed_burst_does_not_shift_clock(monkeypatch, ca
     assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 150 * 3600
     assert "clock jumped by" not in caplog.text
 
+
+def _pack_bits(*fields: tuple[int, int]) -> bytes:
+    """Pack (value, bit_width) tuples big-endian into bytes (for synthetic SPS)."""
+    bits = "".join(f"{val:0{width}b}" for val, width in fields)
+    pad = (-len(bits)) % 8
+    bits += "0" * pad
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+
+
+def _ue_bits(val: int) -> tuple[int, int]:
+    """Encode an unsigned Exp-Golomb code as (int_value, bit_width)."""
+    n = val + 1
+    k = n.bit_length() - 1
+    return (n, 2 * k + 1)
+
+
+def test_extract_sps_and_sps_dimensions():
+    """_extract_sps pulls raw SPS bytes from single-NAL and STAP-A packets, and
+    _sps_dimensions decodes real H.264 SPS dimensions (including cropping and
+    emulation prevention) while rejecting truncated or scaling-matrix SPSs."""
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+    sps_480 = bytes.fromhex("6742c015d901e0bfe5c044000003000400000300783c58b920")
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_1080 = bytes.fromhex("6742c028d900780227e5c044000003000400000300783c60c920")
+
+    assert tc._extract_sps(rtp(sps_720)) == sps_720
+    stap = rtp(
+        b"\x78"
+        + len(b"\x68\xce").to_bytes(2, "big") + b"\x68\xce"
+        + len(sps_320).to_bytes(2, "big") + sps_320
+    )
+    assert tc._extract_sps(stap) == sps_320
+    assert tc._extract_sps(rtp(b"\x78\x00\x02\x68\xce")) is None
+    assert tc._extract_sps(rtp(b"\x78\x00\x00")) is None
+    assert tc._extract_sps(P_FRAME) is None
+    assert tc._extract_sps(rtp(b"")) is None
+
+    assert tc._sps_dimensions(sps_320) == (320, 240)
+    assert tc._sps_dimensions(sps_480) == (480, 360)
+    assert tc._sps_dimensions(sps_720) == (720, 576)
+    assert tc._sps_dimensions(sps_1080) == (1920, 1080)
+
+    # High profile (100), chroma_format_idc=3 (4:4:4), poc_type=1, interlaced (frame_mbs_only=0), no crop -> 640x480
+    high_sps = b"\x67" + _pack_bits(
+        (100, 8), (0, 8), (31, 8), _ue_bits(0),
+        _ue_bits(3), (0, 1), _ue_bits(0), _ue_bits(0), (0, 1), (0, 1),
+        _ue_bits(0), _ue_bits(1), (0, 1), _ue_bits(0), _ue_bits(0), _ue_bits(1), _ue_bits(0),
+        _ue_bits(1), (0, 1),
+        _ue_bits(39), _ue_bits(14),  # 40*16=640, 2*15*16=480
+        (0, 1), (0, 1), (1, 1), (0, 1),
+    )
+    assert tc._sps_dimensions(high_sps) == (640, 480)
+
+    # High profile with seq_scaling_matrix_present_flag=1 returns None (safe fallback)
+    high_scaled = b"\x67" + _pack_bits(
+        (100, 8), (0, 8), (31, 8), _ue_bits(0),
+        _ue_bits(1), _ue_bits(0), _ue_bits(0), (0, 1), (1, 1),
+    )
+    assert tc._sps_dimensions(high_scaled) is None
+
+    # Invalid / truncated / out-of-range SPSs all return None safely
+    tiny_sps = b"\x67" + _pack_bits(
+        (66, 8), (0, 8), (30, 8), _ue_bits(0),
+        _ue_bits(0), _ue_bits(2), _ue_bits(1), (0, 1),
+        _ue_bits(0), _ue_bits(0),  # 16x16 < 64
+        (1, 1), (1, 1), (0, 1),
+    )
+    assert tc._sps_dimensions(tiny_sps) is None
+    assert tc._sps_dimensions(None) is None
+    assert tc._sps_dimensions(b"\x68\xee\x01\x44") is None
+    assert tc._sps_dimensions(b"\x67\x42") is None
+    assert tc._sps_dimensions(b"\x67\x42\xc0\x1f") is None
+    assert tc._sps_dimensions(b"\x67\x42\xc0\x1f" + b"\x00" * 8) is None
+
+
+def test_fixed_canvas_and_fast_initial_keyframes_in_ffmpeg_args(monkeypatch):
+    """fixed_canvas=True locks a square-SAR padded canvas clamped to the opening
+    SPS (no upscaling on 320x240 panels, single SPS across 720x576 -> 320x240),
+    and -force_key_frames emits 0.5 s keyframes for the first 2 s then 1 s."""
+    import asyncio
+
+    seen = []
+
+    async def spawn(*args, **_kw):
+        seen.append(args)
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+    pps = b"\x68\xee\x01\x44"
+
+    async def run_one(sps, **kw):
+        t = tc.Transcoder(sps, pps if sps else None, **kw)
+        assert await t.start(lambda: ([], []))
+        await t.stop()
+
+    asyncio.run(run_one(sps_720, max_width=480, max_height=360, fixed_canvas=True))
+    asyncio.run(run_one(sps_320, max_width=640, max_height=480, fixed_canvas=True))
+    asyncio.run(run_one(None, max_width=480, max_height=360, fixed_canvas=True))
+    asyncio.run(run_one(sps_320, max_width=640, max_height=480, fixed_canvas=False))
+
+    # 720x576 ring into 480x360 cellular tier -> 480x360 fixed canvas with setsar=1
+    vf0 = seen[0][seen[0].index("-vf") + 1]
+    assert "scale=480:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=480:360:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf0
+    assert seen[0][seen[0].index("-force_key_frames") + 1] == "expr:isnan(prev_forced_t)+gte(t,prev_forced_t+if(lt(t,2),0.5,1))"
+
+    # 320x240 ring (e.g. 40515) into 640x480 LAN tier -> clamped to 320x240 (zero upscaling)
+    vf1 = seen[1][seen[1].index("-vf") + 1]
+    assert "scale=320:240:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf1
+
+    # Unknown SPS with fixed_canvas=True -> falls back to max_width x max_height
+    vf2 = seen[2][seen[2].index("-vf") + 1]
+    assert "scale=480:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=480:360:(ow-iw)/2:(oh-ih)/2,setsar=1" in vf2
+
+    # Outgoing view (fixed_canvas=False) -> downscale-only without pad/setsar
+    vf3 = seen[3][seen[3].index("-vf") + 1]
+    assert "scale='min(iw,640)':'min(ih,480)'" in vf3 and "pad=" not in vf3
+
+
+def test_transcoder_closes_seq_gap_only_on_mid_stream_sps_change(caplog):
+    """When a panel switches resolution on the same SSRC after aborting an
+    in-flight frame (leaving a 6-7 packet seq hole before the new SPS),
+    Transcoder._send() closes that hole via AvRtp.follow(). Ordinary same-SPS
+    relay losses and contiguous SPS changes are left untouched."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts_val, payload, ssrc=0x1111):
+        return st.pack("!BBHII", 0x80, 96, seq, ts_val, ssrc) + payload
+
+    sps_720 = bytes.fromhex("6742c01ed900b4126c0440000003004000000783c58b92")
+    sps_320 = bytes.fromhex("6742c00cd90141fb0110000003001000000301e0f142a480")
+
+    caplog.set_level(logging.DEBUG, logger=tc.__name__)
+    t = tc.Transcoder(sps_720, b"\x68\xee\x01\x44")
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 90000, sps_720), mk(101, 90000, b"\x65\x00")])
+    t.begin()
+
+    # Normal relay loss (7 packets dropped) followed by the SAME SPS: gap preserved.
+    t.feed(mk(109, 93600, sps_720))
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 109
+    assert "closing gap" not in caplog.text
+
+    # Resolution switch: 7 packets aborted (110..116) followed by NEW SPS at 117.
+    t.feed(mk(117, 97200, sps_320))
+    t.feed(mk(118, 97200, b"\x65\x00"))
+    assert st.unpack_from("!H", sent[-2], 2)[0] == 110
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 111
+    assert "panel SPS changed across 7-packet seq gap, closing gap" in caplog.text
+
+    # Contiguous SPS switch (raw_gap == 1) does not shift seq_off further.
+    prev_off = t._in_rtp.seq_off
+    t.feed(mk(119, 100800, sps_720))
+    assert t._in_rtp.seq_off == prev_off
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 112
+
+    # Switch via STAP-A across a second gap (5 packets aborted) also closes cleanly.
+    stap_320 = b"\x78" + len(sps_320).to_bytes(2, "big") + sps_320
+    t.feed(mk(125, 104400, stap_320))
+    assert st.unpack_from("!H", sent[-1], 2)[0] == 113
+
+
+def test_transcoder_on_keyframe_fires_after_existing_sinks_once():
+    """Transcoder.on_keyframe fires once when gop.has_keyframe transitions
+    False -> True, AFTER forwarding the completing packet to existing sinks, so
+    a newly promoted sink that replays gop.packets and registers via add_sink
+    never receives the IDR end fragment twice."""
+    t = tc.Transcoder(b"\x67\x42\xc0\x1f", b"\x68\xee\x01\x44")
+    t._feed.close()
+    existing_seen: list[bytes] = []
+    promoted_seen: list[bytes] = []
+    fired: list[int] = []
+    t.add_sink(existing_seen.append)
+
+    def _promote(enc):
+        fired.append(len(enc.gop.packets))
+        promoted_seen.extend(enc.gop.packets)
+        enc.add_sink(promoted_seen.append)
+
+    t.on_keyframe = _promote
+    addr = ("127.0.0.1", 5555)
+    t._from_encoder(STAP_SPS_PPS, addr)
+    t._from_encoder(IDR_START, addr)
+    t._from_encoder(IDR_MID, addr)
+    assert fired == []
+    t._from_encoder(IDR_END, addr)
+    assert fired == [4]
+    assert promoted_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END]
+    t._from_encoder(P_FRAME, addr)
+    assert promoted_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
+    assert existing_seen == [STAP_SPS_PPS, IDR_START, IDR_MID, IDR_END, P_FRAME]
+
+
+def test_snapshot_branch_uses_immediate_select_and_standby_omits_mjpeg(monkeypatch):
+    """Primary transcoders emit the first JPEG immediately via timestamp-based
+    select + -fps_mode passthrough (instead of fps=2), while video-only standby
+    encoders (snapshots=False) omit the mjpeg branch and stdout pipe entirely."""
+    import asyncio
+
+    calls: list[tuple[tuple, dict]] = []
+
+    async def spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _p: True)
+
+    async def run():
+        t_primary = tc.Transcoder(None, None, snapshots=True)
+        assert await t_primary.start(lambda: ([], []))
+        await t_primary.stop()
+
+        t_standby = tc.Transcoder(None, None, max_bitrate=132, snapshots=False)
+        assert await t_standby.start(lambda: ([], []))
+        await t_standby.stop()
+
+    asyncio.run(run())
+    p_args, p_kw = calls[0]
+    assert "mjpeg" in p_args and "image2pipe" in p_args and "pipe:1" in p_args
+    assert p_kw["stdout"] is asyncio.subprocess.PIPE
+    mjpeg_vf_idx = [i for i, a in enumerate(p_args) if a == "-vf"][-1]
+    assert p_args[mjpeg_vf_idx + 1] == "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.5)'"
+    assert p_args[mjpeg_vf_idx + 2:mjpeg_vf_idx + 4] == ("-fps_mode", "passthrough")
+
+    s_args, s_kw = calls[1]
+    assert "mjpeg" not in s_args and "image2pipe" not in s_args and "pipe:1" not in s_args
+    assert s_kw["stdout"] is asyncio.subprocess.DEVNULL
+
+
+
+# ─── Early frame flush (AUD) ─────────────────────────────────────────────────
+
+AUD = b"\x00\x00\x00\x01\x09\xf0"
+
+
+def _capturing(**kw):
+    """A transcoder that records what it hands to ffmpeg."""
+    sent: list[bytes] = []
+    t = tc.Transcoder(None, None, **kw)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda _s, d, _a: sent.append(d), "close": lambda _s: None})()
+    return t, sent
+
+
+def _pkt(payload, seq=1, ts=9000, marker=True, ssrc=0x1111, first=0x80, header=b"", pad=b""):
+    return (struct.pack("!BBHII", first, (0x80 if marker else 0) | 96, seq, ts, ssrc)
+            + header + payload + pad)
+
+
+@pytest.mark.parametrize("packet", [
+    _pkt(b"\x41\xaa"),                                                # P slice
+    _pkt(b"\x65\xaa"),                                                # IDR slice
+    _pkt(b"\x7c\x45\xaa"),                                            # last fragment of an IDR
+    _pkt(b"\x5c\x41\xaa"),                                            # last fragment of a P slice
+    _pkt(b"\x41\xaa", first=0x82, header=bytes(8)),                   # two CSRCs
+    _pkt(b"\x41\xaa", first=0x90, header=b"\xbe\xde\x00\x01" + bytes(4)),   # header extension
+], ids=["p", "idr", "fua-idr-end", "fua-p-end", "csrc", "extension"])
+def test_the_last_packet_of_a_frame_closes_it_for_the_parser(packet):
+    t, sent = _capturing()
+    t._send(packet)
+    assert sent == [packet + AUD]
+
+
+@pytest.mark.parametrize("packet", [
+    _pkt(b"\x41\xaa", marker=False),                                  # not the last packet
+    _pkt(b"\x7c\x05\xaa"),                                            # middle fragment
+    _pkt(b"\x7c\x47\xaa"),                                            # last fragment of an SPS
+    _pkt(b"\x7c"),                                                     # truncated FU-A
+    _pkt(b"\x78\x00\x02\x41\xaa"),                                    # STAP-A: length-prefixed NALs
+    _pkt(b"\x67\x42"), _pkt(b"\x68\xce"), _pkt(b"\x06\x05"), _pkt(b"\x09\xf0"),
+    _pkt(b"\x41\xaa", first=0xA0, pad=b"\x00\x00\x03"),               # padding after the NAL
+    _pkt(b""),                                                         # no payload
+    _pkt(b"\x41\xaa", first=0x90, header=b"\xbe\xde\x00\x09"),        # extension past the end
+    # A CSRC whose first byte looks like a P slice in front of an SPS.
+    _pkt(b"\x67\x42", first=0x81, header=b"\x41\x00\x00\x00"),
+], ids=["no-marker", "fua-middle", "fua-sps", "fua-truncated", "stap-a", "sps", "pps", "sei", "aud",
+        "padded", "empty", "bad-extension", "csrc-lookalike"])
+def test_any_other_packet_reaches_ffmpeg_untouched(packet):
+    t, sent = _capturing()
+    t._send(packet)
+    assert sent == [packet]
+
+
+def test_a_panel_that_marks_every_slice_turns_the_flush_off_for_that_stream(caplog):
+    t, sent = _capturing()
+    with caplog.at_level("DEBUG", logger=tc.__name__):
+        t._send(_pkt(b"\x41\x01", seq=1, ts=9000))
+        t._send(_pkt(b"\x41\x02", seq=2, ts=9000))         # same frame, after its marker
+        t._send(_pkt(b"\x41\x03", seq=3, ts=15000))
+        t._send(_pkt(b"\x41\x04", seq=4, ts=15000))
+    assert [p.endswith(AUD) for p in sent] == [True, False, False, False]
+    assert caplog.text.count("early frame flush off") == 1
+    # Another leg is another encoder: it gets its own chance.
+    t._send(_pkt(b"\x41\x05", seq=900, ts=77, ssrc=0x2222))
+    assert sent[-1].endswith(AUD)
+
+
+def test_a_marked_slice_overtaken_by_the_next_one_counts_too():
+    t, sent = _capturing()
+    t._send(_pkt(b"\x41\x02", seq=2))
+    t._send(_pkt(b"\x41\x01", seq=1))
+    t._send(_pkt(b"\x41\x03", seq=3, ts=15000))
+    assert [p.endswith(AUD) for p in sent] == [True, False, False]
+
+
+def test_relay_reordering_and_duplicates_do_not_turn_the_flush_off():
+    """The cloud relay swaps packets: an earlier fragment that arrives after
+    the marker of its frame is not a second end of the frame."""
+    t, sent = _capturing()
+    t._send(_pkt(b"\x7c\x81\x01", seq=65534, marker=False))
+    t._send(_pkt(b"\x7c\x41\x03", seq=0))                        # the end, early (and past the wrap)
+    t._send(_pkt(b"\x7c\x01\x02", seq=65535, marker=False))      # the middle, late
+    t._send(_pkt(b"\x7c\x41\x03", seq=0))                        # the end again
+    t._send(_pkt(b"\x41\x04", seq=1, ts=15000))
+    t._send(_pkt(b"\x7c\x01\x02", seq=65535, marker=False))      # later still, a frame behind
+    t._send(_pkt(b"\x41\x05", seq=2, ts=21000))
+    assert [p.endswith(AUD) for p in sent] == [False, True, False, True, True, False, True]
+
+
+def test_a_group_with_a_marker_on_every_slice_is_never_split():
+    """The opening keyframe is in the group: seen before it is fed, or the
+    view would start from a keyframe cut in two."""
+    t, sent = _capturing()
+    gop = [_pkt(b"\x65\x01", seq=1), _pkt(b"\x65\x02", seq=2), b"\x80short"]
+    t._backlog_fn = lambda: ([], gop)
+    t.begin()
+    t.feed(_pkt(b"\x41\x03", seq=3, ts=15000))
+    assert not any(p.endswith(AUD) for p in sent)
+
+    t2, sent2 = _capturing()
+    t2._backlog_fn = lambda: ([], [_pkt(b"\x65\x01", seq=1), _pkt(b"\x41\x02", seq=2, ts=15000)])
+    t2.begin()
+    t2.feed(_pkt(b"\x41\x03", seq=3, ts=21000))
+    assert [p.endswith(AUD) for p in sent2] == [True, True, True]
+
+
+def test_the_frame_delay_is_true_with_the_early_flush(monkeypatch):
+    """After an AUD ffmpeg stamps every frame with the timestamp of the one
+    before. Matched on its own timestamp a frame out after 5 ms read 72 ms."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t, _ = _capturing()
+    for i in range(6):
+        clock["t"] = i * 0.067
+        t._send(_pkt(b"\x7c\x81\x01", seq=2 * i, ts=9000 + i * 6000, marker=False))
+        t._send(_pkt(b"\x7c\x41\x02", seq=2 * i + 1, ts=9000 + i * 6000))
+        if i == 1:
+            continue                             # same timestamp as frame 0: `select` drops it
+        clock["t"] += 0.005
+        t._from_encoder(_pkt(b"\x41", ts=777 + max(0, i - 1) * 6000), ("127.0.0.1", 1))
+    assert [round(d * 1000) for d in t.frame_delays] == [5] * 5
+
+
+def test_the_frame_delay_follows_a_lost_marker_and_ignores_a_late_packet(monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t, _ = _capturing()
+
+    def feed(at, seq, ts, payload, marker=False):
+        clock["t"] = at
+        t._send(_pkt(payload, seq=seq, ts=ts, marker=marker))
+
+    feed(1.0, 1, 0, b"\x41\x01", marker=True)
+    feed(2.0, 2, 6000, _START)                # comes out as 0, like the first: no entry
+    feed(3.0, 5, 12000, _START)               # the marker (4) is lost: comes out as 6000
+    feed(3.1, 6, 12000, _END, marker=True)
+    feed(3.5, 3, 6000, _MIDDLE)               # late, a frame behind
+    feed(4.0, 7, 18000, b"\x41\x05", marker=True)
+    assert dict(t._in_at) == {0: 1.0, 6000: 3.1, 12000: 4.0}
+
+
+# A P slice in fragments, as the 40517 sends it.
+_START, _MIDDLE, _END = b"\x5c\x81\x01", b"\x5c\x01\x02", b"\x5c\x41\x03"
+
+
+def _stamps(sent):
+    return [(struct.unpack_from("!H", p, 2)[0], struct.unpack_from("!I", p, 4)[0], p.endswith(AUD))
+            for p in sent]
+
+
+def _labels(sent):
+    """The timestamp ffmpeg gives each frame: that of the packet it begins in,
+    in sequence order. An AUD begins the next frame inside the packet it ends."""
+    labels, begun = [], None
+    for p in sorted(sent, key=lambda p: struct.unpack_from("!H", p, 2)[0]):
+        ts = struct.unpack_from("!I", p, 4)[0]
+        nal = p[12] & 0x1F
+        if nal != 28 or p[13] & 0x80:                    # a slice begins here
+            labels.append(ts if begun is None else begun)
+            begun = None
+        if p.endswith(AUD):
+            begun = ts
+    return labels
+
+
+def test_a_lost_marker_costs_no_frame_after_it():
+    """Two frames with one timestamp: the `select` filter drops the second. A
+    lost marker made the frame after the next one, a good one, such a second."""
+    t, sent = _capturing()
+    seq = 0
+    for n in range(8):
+        for payload, marker in ((_START, False), (_END, True)):
+            if not (n == 3 and marker):                  # the relay loses it
+                t._send(_pkt(payload, seq=seq, ts=6000 * n, marker=marker))
+            seq += 1
+    labels = _labels(sent)
+    assert labels == [0, 0, 6000, 12000, 18000, 24000, 30000, 36000]
+    # Only the start of the frame after the loss is restamped.
+    own = {2 * n + k: 6000 * n for n in range(8) for k in (0, 1)}
+    assert [s for s, ts, _ in _stamps(sent) if ts != own[s]] == [8]
+
+
+def test_the_restamp_survives_reordering():
+    t, sent = _capturing()
+    t._send(_pkt(_START, seq=0, ts=0, marker=False))
+    t._send(_pkt(_END, seq=1, ts=0))
+    t._send(_pkt(_START, seq=2, ts=6000, marker=False))  # its end (3) is lost
+    t._send(_pkt(_END, seq=6, ts=12000))                 # the end overtakes the rest
+    t._send(_pkt(_MIDDLE, seq=5, ts=12000, marker=False))
+    t._send(_pkt(_START, seq=4, ts=12000, marker=False))
+    assert _stamps(sent)[3:] == [(6, 12000, True), (5, 6000, False), (4, 6000, False)]
+    t._send(_pkt(_START, seq=7, ts=18000, marker=False))
+    assert _labels(sent) == [0, 0, 6000, 12000]
+
+
+def test_a_marker_that_was_only_late_still_closes_its_frame():
+    t, sent = _capturing()
+    t._send(_pkt(_START, seq=0, ts=0, marker=False))
+    t._send(_pkt(_END, seq=1, ts=0))
+    t._send(_pkt(_START, seq=2, ts=6000, marker=False))
+    t._send(_pkt(_START, seq=4, ts=12000, marker=False))
+    t._send(_pkt(_END, seq=3, ts=6000))                  # after the next frame began
+    t._send(_pkt(_END, seq=5, ts=12000))
+    t._send(_pkt(_START, seq=6, ts=18000, marker=False))
+    assert _stamps(sent)[4] == (3, 6000, True)
+    assert _labels(sent) == [0, 0, 6000, 12000]
+
+
+def test_a_whole_frame_in_one_packet_after_a_lost_marker_is_left_open():
+    """Its packet cannot carry both the timestamp of this frame and that of the
+    next one, so the flush waits for the next frame in fragments."""
+    t, sent = _capturing()
+    t._send(_pkt(b"\x41\x01", seq=0, ts=0))
+    t._send(_pkt(_START, seq=1, ts=6000, marker=False))  # its end (2) is lost
+    t._send(_pkt(b"\x41\x02", seq=3, ts=12000))
+    t._send(_pkt(b"\x41\x03", seq=4, ts=18000))
+    t._send(_pkt(_START, seq=5, ts=24000, marker=False))
+    t._send(_pkt(_END, seq=6, ts=24000))
+    t._send(_pkt(b"\x41\x04", seq=7, ts=30000))
+    assert _labels(sent) == [0, 0, 6000, 12000, 18000, 24000]
+    assert [aud for _, _, aud in _stamps(sent)] == [True, False, False, False, False, True, True]
+
+
+def test_a_stream_without_the_flush_is_never_restamped():
+    t, sent = _capturing()
+    packets = [_pkt(b"\x41\x01", seq=n, ts=6000 * n, marker=False) for n in range(4)]
+    for p in packets:
+        t._send(p)
+    assert sent == packets
+
+
+def test_no_output_rounds_the_panels_timestamps(monkeypatch):
+    """By default ffmpeg counts encoder time in declared frames: 1/15 s. An encoder
+    started mid-call puts its frames on the rounding edge, and pairs of them came out
+    with one timestamp (10.3 fps instead of 15); two JPEGs with one timestamp are an
+    error that ends the whole ffmpeg. Every output needs its own option."""
+    import asyncio
+
+    calls = []
+
+    async def spawn(*args, **_kw):
+        calls.append(args)
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _p: True)
+
+    async def run():
+        for snapshots in (True, False):
+            t = tc.Transcoder(None, None, snapshots=snapshots)
+            assert await t.start(lambda: ([], []))
+            await t.stop()
+
+    asyncio.run(run())
+    for args, encoders in zip(calls, (["libx264", "mjpeg"], ["libx264"]), strict=True):
+        # An output's options run from the "-an" that opens it to the next one.
+        starts = [i for i, a in enumerate(args) if a == "-an"] + [len(args)]
+        outputs = [args[a:b] for a, b in zip(starts, starts[1:], strict=False)]
+        assert [o[o.index("-c:v") + 1] for o in outputs] == encoders
+        for o in outputs:
+            assert o.count("-enc_time_base") == 1
+            i = o.index("-enc_time_base")
+            assert o[i + 1] == "1:90000" and i < o.index("-c:v")

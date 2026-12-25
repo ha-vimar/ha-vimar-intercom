@@ -24,8 +24,9 @@ import time
 
 from . import frame_grabber, ring_log
 from . import media_handler as media
+from . import perf_trace as trace
 from . import runtime as R
-from .homekit_audio import _MASK32, _signed32, free_udp_port, write_sdp
+from .homekit_audio import _MASK32, _signed32, free_udp_port, port_bound, write_sdp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +56,12 @@ def video_ready(hub) -> bool:
     """Video packets from the panel are arriving for this call or ring preview."""
     vp = media.video_proto
     return bool(hub.video_active and vp and vp.pkt_count > 0)
+
+
+def video_negotiated(hub) -> bool:
+    """The current call or ring preview negotiated a video stream in SDP, even
+    if the panel's first video RTP packet has not arrived yet."""
+    return bool(hub.video_active and getattr(media.video_proto, "remote_addr", None))
 
 
 def parameter_sets(panel_uri: str | None = None) -> tuple[bytes | None, bytes | None]:
@@ -138,13 +145,15 @@ def _gop_in_sequence_order() -> list[bytes]:
 def gop_has_keyframe() -> bool:
     """True when the cached group holds a WHOLE IDR, not only its first pieces.
 
-    An IDR split in FU-A counts only with both its start and its end fragment:
-    the phone silently drops a truncated IDR and stays black until the next
-    natural keyframe, three seconds later. media_handler caches the group in
-    ARRIVAL order, so it is put in sequence order first: only then does the
-    start fragment come before the end.
+    An IDR split in FU-A counts only when its start, every intervening
+    fragment, and its end fragment are present with matching SSRC, timestamp,
+    and contiguous 16-bit RTP sequence numbers (tolerating duplicates): a
+    missing middle fragment leaves the phone black until the next natural
+    keyframe, three seconds later. media_handler caches the group in ARRIVAL
+    order, so it is put in sequence order first so reordered fragments assemble
+    before validation.
     """
-    started = False
+    idr_state: tuple[int, int, int] | None = None  # (ssrc, ts, expected_seq)
     for rtp in _gop_in_sequence_order():
         bounds = media.rtp_payload_bounds(rtp)
         if bounds is None:
@@ -153,22 +162,38 @@ def gop_has_keyframe() -> bool:
         if payload[0] & 0x1F != 28:            # single NAL or STAP-A
             if 5 in _nal_types(rtp):
                 return True
+            idr_state = None
             continue
         if len(payload) < 2:
+            idr_state = None
             continue
         fu = payload[1]
         if fu & 0x1F != 5:
+            idr_state = None
             continue
+        seq, ts, ssrc = struct.unpack_from("!HII", rtp, 2)
         if fu & 0x80:
-            started = True
-        elif fu & 0x40 and started:
-            return True
+            if fu & 0x40:
+                return True
+            idr_state = (ssrc, ts, (seq + 1) & 0xFFFF)
+        elif idr_state is not None:
+            open_ssrc, open_ts, expected_seq = idr_state
+            if ssrc != open_ssrc or ts != open_ts:
+                idr_state = None
+            elif seq == expected_seq:
+                if fu & 0x40:
+                    return True
+                idr_state = (open_ssrc, open_ts, (seq + 1) & 0xFFFF)
+            elif seq != (expected_seq - 1) & 0xFFFF:
+                # Gap inside the fragmented IDR (e.g. 100 start, 101 lost, 102 end).
+                idr_state = None
     return False
 
 
 def gop_for_direct_video() -> tuple[list[bytes], list[bytes]]:
     """(prefix, group): the last keyframe group in sequence order, plus SPS/PPS
-    when it lacks them, placed right before the group's first packet.
+    when it lacks either parameter set, placed right before the group's first
+    packet.
 
     Taken with no await in between by the caller, together with adding its
     sink, so the replayed group and the live packets meet without a gap.
@@ -176,8 +201,16 @@ def gop_for_direct_video() -> tuple[list[bytes], list[bytes]]:
     gop = _gop_in_sequence_order()
     if not gop:
         return [], []
-    if any(7 in _nal_types(p) for p in gop):
-        return [], gop
+    has_sps = False
+    has_pps = False
+    for p in gop:
+        types = _nal_types(p)
+        if 7 in types:
+            has_sps = True
+        if 8 in types:
+            has_pps = True
+        if has_sps and has_pps:
+            return [], gop
     sps, pps = parameter_sets()
     return ([_stap_a(sps, pps, gop[0])] if sps and pps else []), gop
 
@@ -271,6 +304,9 @@ class AudioTap:
     RESYNC_BEHIND_RUN = 5
     _SILENCE = b"\xff" * 160
 
+    trace_ref = trace.NO_CALL    # the view, for the trace
+    _trace_heard = False         # ffmpeg listens: from here on it gets what we send
+
     def __init__(self) -> None:
         self.port = free_udp_port()
         self.sdp_path = write_sdp(
@@ -331,6 +367,12 @@ class AudioTap:
                 self._fill_seq_end = None
         if self._last_at is None or _signed32(ts - self._last_ts) > 0:
             self._last_ts, self._last_at = ts, now
+        if trace.ON:
+            if not self._trace_heard and port_bound(self.port):
+                self._trace_heard = True
+                trace.event("audio", "encoder_listens", self.trace_ref)
+            if self._trace_heard:
+                trace.path("audio", "encode", ts, self.trace_ref)
         try:
             self._sock.sendto(header + payload, self._dest)
         except OSError:
@@ -436,8 +478,22 @@ class AudioTap:
         now = time.monotonic()
         if now - self._last_audio < self.FILL_AFTER:
             return
-        ts = self._now_ts(now)
-        self._emit(self._SILENCE, ts, now)
+        if self._last_at is None:
+            ts = self._last_ts
+            grid_at = now
+        else:
+            # Advance on the 20 ms slot grid instead of resetting _last_at to
+            # jittered wall time with max(1, round(...)): a >10 ms scheduling
+            # hiccup followed by an on-time tick previously ratcheted the
+            # silence clock forward by +20 ms per event (~+120 ms over 17.5 s).
+            slots = round((now - self._last_at) / _SLOT)
+            if slots < 1:
+                return
+            ts = (self._last_ts + slots * 160) & _MASK32
+            grid_at = self._last_at + slots * _SLOT
+            if abs(now - grid_at) > 0.2:
+                grid_at = now
+        self._emit(self._SILENCE, ts, grid_at)
         self._fill_end = (ts + len(self._SILENCE)) & _MASK32
         self._fill_seq_end = self._next_seq
         self._filled_since_audio = True
@@ -460,20 +516,42 @@ class AudioTap:
         if media.audio_proto and not self._attached:
             media.audio_proto.rtp_sinks.append(self._send)
             self._attached = True
+            if trace.ON:
+                trace.event("audio", "tap_attached", self.trace_ref)
         if self._filler is None:
             try:
                 self._filler = asyncio.get_running_loop().create_task(self._fill())
             except RuntimeError:  # no loop (tests): only the forwarding
                 pass
 
-    def close(self) -> None:
+    def detach(self) -> None:
+        """Synchronously detach from audio_proto and cancel silence fill.
+
+        Called when a HomeKit view starts closing (before awaiting ffmpeg
+        termination) so a slow shutdown never forwards the next call's audio
+        into a dying session. Keeps the UDP socket and SDP file intact until
+        close() runs after ffmpeg exits."""
         if self._filler:
             self._filler.cancel()
             self._filler = None
+        self.pause()
+
+    def pause(self) -> None:
+        """No more panel audio, but the silence goes on: the view waits for
+        the same visitor to ring again, and its ffmpeg must not time out.
+        attach() takes up the next call's audio."""
         if self._attached and media.audio_proto and self._send in media.audio_proto.rtp_sinks:
             media.audio_proto.rtp_sinks.remove(self._send)
         self._attached = False
+        # The next call has its own clock, even on the same SSRC: measured
+        # against this one, all of its audio would look late and be dropped.
+        self._offset = None
+
+    def close(self) -> None:
+        self.detach()
         self._sock.close()
+        if trace.ON:
+            trace.event("audio", "tap_closed", self.trace_ref, filled=self.filled, late=self.late_dropped)
         # What the relay cost this view: silence put in for lost audio, late packets dropped.
         _LOGGER.debug("HomeKit audio: %d silence packets filled, %d late packets dropped",
                       self.filled, self.late_dropped)

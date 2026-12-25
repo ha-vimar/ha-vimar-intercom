@@ -7,6 +7,7 @@ that both directions really pass, and that only the right packets pass.
 """
 import asyncio
 import base64
+import functools
 import os
 import socket
 import struct
@@ -557,6 +558,22 @@ class TestFirstVoice:
             b._note_voice(self.frame(200))
         assert fired == []
 
+    def test_talk_can_answer_the_same_visitors_second_ring(self):
+        """The view moves on to it. Talk had already fired on the first."""
+        fired = []
+        b = self.bridge(fired)
+        b._pre_answer_buf = audio.deque([b"old"])
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True]
+        b.new_ring()
+        assert not b._pre_answer_buf, "nothing said to the first call reaches the second"
+        b._note_voice(self.frame(5000))
+        assert fired == [True], "one loud frame is still not speech"
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True, True]
+
     def test_a_short_blip_followed_by_a_pause_does_not_answer(self):
         fired = []
         b = self.bridge(fired)
@@ -601,10 +618,12 @@ class TestFirstVoice:
         for _ in range(3):                        # 60 ms burst
             b._note_voice(self.frame(5000))
             clock[0] += 0.02
+        b._pre_answer_buf = audio.deque([self.frame(5000)])
         clock[0] += 2.0                           # 2 s gap with zero PCM frames
         for _ in range(3):                        # another 60 ms burst
             b._note_voice(self.frame(5000))
             clock[0] += 0.02
+        assert not b._pre_answer_buf
         assert fired == [], "separate bursts across a silent gap must reset accumulator"
 
 
@@ -1080,6 +1099,36 @@ class TestStoppingFfmpeg:
         self.stop(None)
 
 
+class TestStoppingFfmpegFast:
+    """An ffmpeg that only writes RTP has nothing to finish: SIGKILL at once."""
+
+    @staticmethod
+    def stop(proc):
+        async def run():
+            proc._exited = asyncio.Event()
+            await audio.stop_ffmpeg(proc, fast=True)
+        asyncio.run(run())
+
+    def test_killed_and_reaped_without_a_terminate(self):
+        p = _Stubborn(99)
+        self.stop(p)
+        assert p.calls == ["kill"] and p.returncode == -9
+
+    def test_one_already_gone_is_left_alone(self):
+        p = _Stubborn(0, gone=True)
+        self.stop(p)
+        assert p.calls == ["kill"]
+        done = _Stubborn(0)
+        done.returncode = 0
+        self.stop(done)
+        assert done.calls == []
+        asyncio.run(audio.stop_ffmpeg(None, fast=True))
+
+    def test_only_an_explicit_fast_skips_the_polite_way(self):
+        with pytest.raises(TypeError):
+            asyncio.run(audio.stop_ffmpeg(_Stubborn(0), True))
+
+
 def test_port_bound_sees_a_taken_port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1234,7 +1283,7 @@ class TestAudioBridgeHardening:
             bridge._talk_last_at = time.monotonic() - 1.0
             bridge._from_encoder(rtp(1, 960, ssrc=0x2222), ("127.0.0.1", 55555))
             bridge._last_rtp_ts = 960
-            bridge._last_rtp_wall = time.time()
+            bridge._last_rtp_mono = time.monotonic()
             bridge._send_sr()
             assert bridge.stats["sr_sent"] == 0
             assert bridge._send_talk_keepalive() is False
@@ -1285,3 +1334,389 @@ class TestAudioBridgeHardening:
             await bridge.stop()
 
         asyncio.run(scenario())
+
+    def test_prewarm_talk_seeds_keepalive_discards_prewarm_pcm_and_reanchors_voice(self, monkeypatch):
+        """prewarm_talk() starts ffmpeg ahead of the first Talk press, sends
+        one Opus silence keepalive to initialize the decoder, discards decoded
+        prewarm silence in _pump_pcm(), and seamlessly re-anchors seq/ts when
+        the phone's first real Talk SSRC arrives."""
+        decoders: list[_ListeningDecoder] = []
+        forwarded_pcm: list[bytes] = []
+
+        async def spawn(*args, **_kw):
+            with open(args[args.index("-i") + 1]) as f:
+                port = int(f.read().split("m=audio ")[1].split()[0])
+            dec = _ListeningDecoder(port)
+            decoders.append(dec)
+            return dec
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, forwarded_pcm.append)
+            await bridge.start()
+            try:
+                bridge.prewarm_talk()
+                bridge.prewarm_talk()  # idempotent while starting
+                for _ in range(100):
+                    if bridge._talk_ready:
+                        break
+                    await asyncio.sleep(0.01)
+                assert bridge._talk_ready and bridge._talk_prewarmed and len(decoders) == 1
+                await asyncio.sleep(0.02)
+                ka_pkt, _ = decoders[0].sock.recvfrom(2048)
+                ka_seq, ka_ts, ka_ssrc = struct.unpack_from("!HII", ka_pkt, 2)
+                assert ka_pkt[12:] == audio._OPUS_SILENCE
+
+                # Prewarmed silence decoded before any phone packet is ignored.
+                orig_proc = bridge._talk_proc
+                bridge._talk_proc = type(
+                    "P", (), {"returncode": 0, "stdout": type("S", (), {
+                        "chunks": [b"\x00" * 320],
+                        "read": lambda self, _n: asyncio.sleep(0, result=self.chunks.pop(0) if self.chunks else b""),
+                    })()}
+                )()
+                await bridge._pump_pcm()
+                bridge._talk_proc = orig_proc
+                assert forwarded_pcm == [] and bridge.stats["pcm_frames"] == 0
+
+                # First real phone packet (different SSRC, arbitrary random seq/ts)
+                # clears _talk_prewarmed and re-anchors cleanly past the keepalive.
+                phone_tx = audio.SRTPContext(KEY)
+                voice_plain = rtp(41234, 99999999, ssrc=0x55555555, payload=b"\xab\xcd\xef")
+                bridge._from_phone(phone_tx.protect(voice_plain), ("127.0.0.1", 9))
+                assert not bridge._talk_prewarmed and bridge.stats["from_phone"] == 1
+                await asyncio.sleep(0.02)
+                v_pkt, _ = decoders[0].sock.recvfrom(2048)
+                v_seq, v_ts, v_ssrc = struct.unpack_from("!HII", v_pkt, 2)
+                assert v_ssrc == ka_ssrc
+                assert v_seq == (ka_seq + 1) & 0xFFFF
+                assert audio._signed32(v_ts - ka_ts) >= 960
+                assert v_pkt[12:] == b"\xab\xcd\xef"
+            finally:
+                await bridge.stop()
+                for d in decoders:
+                    d.sock.close()
+
+        asyncio.run(scenario())
+
+    def test_sender_report_uses_monotonic_delta_immune_to_wall_clock_step(self, monkeypatch):
+        """An NTP wall-clock jump must not distort the RTP timestamp in audio SRs."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        try:
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            bridge._ssrc = 0x1234
+            bridge._last_rtp_ts = 10000
+            mono = [500.0]
+            wall = [1_700_000_000.0]
+            monkeypatch.setattr(audio.time, "monotonic", lambda: mono[0])
+            monkeypatch.setattr(audio.time, "time", lambda: wall[0])
+            bridge._last_rtp_mono = mono[0]
+            # Wall clock jumps backwards by 60 s (NTP step) while 0.25 s elapses monotonically.
+            mono[0] = 500.25
+            wall[0] = 1_699_999_940.0
+            sr = bridge._sender_report()
+            rtp_ts = struct.unpack_from("!I", sr, 16)[0]
+            assert rtp_ts == 10000 + int(0.25 * 16000)
+        finally:
+            sock.close()
+
+    def test_port_bound_falls_back_to_bind_probe_without_procfs(self, monkeypatch):
+        """On platforms without /proc/net/udp, port_bound falls back to binding."""
+        monkeypatch.setattr(audio, "_PROC_UDP_LOCAL", {"/nonexistent/proc/udp": ("0100007F",)})
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            assert audio.port_bound(port) is True
+        assert audio.port_bound(port) is False
+
+    def test_stop_ffmpeg_kills_process_on_cancellation(self):
+        """Cancelling stop_ffmpeg mid-wait (e.g. during HA shutdown while a
+        background transcoder retirement runs) must SIGKILL the process."""
+        class StubbornProc:
+            returncode = None
+            killed = False
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                await asyncio.sleep(10)
+
+        async def scenario():
+            proc = StubbornProc()
+            task = asyncio.create_task(audio.stop_ffmpeg(proc))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert proc.killed
+
+        asyncio.run(scenario())
+
+    def test_mute_stops_pcm_forwarding_and_first_voice(self):
+        """AudioBridge.mute() synchronously prevents decoded PCM frames from
+        forwarding to the panel or firing on_first_voice while closing."""
+        frames: list[bytes] = []
+        voices: list[bool] = []
+        loud = struct.pack("<160h", *([4000, -4000] * 80))
+
+        class FakeStdout:
+            def __init__(self):
+                self._left = 2
+
+            async def read(self, _n):
+                if self._left:
+                    self._left -= 1
+                    return loud * 6
+                return b""
+
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._stopping = False
+        bridge._talk_proc = types.SimpleNamespace(stdout=FakeStdout())
+        bridge._on_pcm = frames.append
+        bridge._on_first_voice = lambda: voices.append(True)
+        bridge.on_first_audio = lambda: None
+        bridge._voice_fired, bridge._loud_ms = False, 0
+        bridge.stats = {"pcm_frames": 0}
+        bridge.mute()
+        asyncio.run(bridge._pump_pcm())
+        assert frames == []
+        assert voices == []
+        assert bridge.on_first_audio is None
+
+    def test_pre_answer_buffer_preserves_opening_word_on_lan_and_restores_cap(self, monkeypatch):
+        """H4 + M1:
+        - While negotiating (talk_mode='hold' OR audio_proto has no remote_addr/
+          tx_enabled yet, e.g. offerless 180 awaiting ACK SDP), flush_pre_answer()
+          retains buffered speech instead of discarding it into a disabled queue.
+        - Once audio TX is ready, all buffered frames flush intact (>640 B LAN cap).
+        - At the exact 640 B boundary, post-enqueue checking avoids clipping 20 ms.
+        - Quiet inter-word frames shrink backlog silently; continuous loud speech
+          past the drain window reduces cap gradually instead of abruptly.
+        - Stale call generation (talk_mode='discard') clears and drops PCM."""
+        ap = types.SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
+        monkeypatch.setattr(audio.media, "audio_proto", ap)
+        mode = ["hold"]
+        voices: list[bool] = []
+        loud = struct.pack("<160h", *([4000, -4000] * 80))
+        quiet = b"\x00" * 320
+
+        class ChunkedStdout:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            async def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._stopping = False
+        bridge._on_pcm = audio.media.send_audio
+        bridge._on_first_voice = lambda: voices.append(True)
+        bridge.on_first_audio = None
+        bridge._voice_fired, bridge._loud_ms, bridge._quiet_ms = False, 0, 0
+        bridge._last_voice_at = None
+        bridge.talk_mode = lambda: mode[0]
+        bridge._pre_answer_buf = audio.deque(maxlen=audio.PRE_ANSWER_MAX_FRAMES)
+        bridge._pre_answer_cap = 0
+        bridge._pre_answer_drain_until = 0.0
+        bridge._pre_answer_shrink_ticks = 0
+        bridge.stats = {"pcm_frames": 0}
+
+        # 8 loud 20 ms frames (160 ms) arrive while ringing: voice gate triggers
+        # at 120 ms and all 160 ms stay buffered locally.
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 8]))
+        asyncio.run(bridge._pump_pcm())
+        assert voices == [True]
+        assert len(ap.tx_buf) == 0
+        assert len(bridge._pre_answer_buf) == 8
+
+        # H4: Even if mode flips to 'deliver' before ACK SDP populates remote_addr
+        # and tx_enabled, flush_pre_answer() refuses to discard into an unready queue!
+        mode[0] = "deliver"
+        assert bridge.flush_pre_answer() == 0
+        assert len(bridge._pre_answer_buf) == 8
+        assert len(ap.tx_buf) == 0
+
+        # ACK SDP sets remote_addr + tx_enabled=True -> flush preserves all 8 frames!
+        ap.remote_addr = ("192.0.2.1", 4000)
+        ap.tx_enabled = True
+        assert bridge.flush_pre_answer() == 8
+        assert len(ap.tx_buf) == 8 * 160
+        assert bridge.stats["pcm_frames"] == 8
+
+        # M1 boundary: pacer drains down to EXACTLY 640 B (normal_cap); appending
+        # the next 160 B loud frame must NOT clip 20 ms (post-enqueue = 800 B)!
+        del ap.tx_buf[:4 * 160]
+        assert len(ap.tx_buf) == 640
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 800
+
+        # M1 silence shrink: quiet inter-word frame is skipped while excess backlog
+        # exists (pacer drains 160 B without adding 160 B of silence).
+        before_frames = bridge.stats["pcm_frames"]
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([quiet]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 800 and bridge.stats["pcm_frames"] == before_frames
+
+        # Once pacer drains to 480 B (480 + 160 = 640 <= normal_cap), normal cap resumes.
+        del ap.tx_buf[:2 * 160]
+        assert len(ap.tx_buf) == 480
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 640 and bridge._pre_answer_cap == 0
+
+        # M1 gradual reduction past drain window on continuous non-stop speech.
+        bridge._pre_answer_cap = 1280
+        bridge._pre_answer_drain_until = 0.0
+        bridge._pre_answer_shrink_ticks = 0
+        ap.tx_buf[:] = b"\xaa" * 1280
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 10]))
+        asyncio.run(bridge._pump_pcm())
+        assert bridge._pre_answer_cap == 1120, "stepped down gradually by 160 B, not abrupt drop to 640"
+
+        # H6 stale generation ('discard') clears buffer and drops PCM without forwarding.
+        mode[0] = "hold"
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(bridge._pre_answer_buf) == 3
+        mode[0] = "discard"
+        ap.tx_buf.clear()
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 2]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(bridge._pre_answer_buf) == 0
+        assert len(ap.tx_buf) == 0
+
+        # 60 ms HomeHub burst schedule (tx_cap=1120 B): flushing 8 frames (1280 B),
+        # draining 1 burst (480 B -> 800 B), and receiving a 60 ms burst (3 frames)
+        # preserves speech cleanly without clipping at the 1120 B boundary.
+        mode[0] = "hold"
+        bridge._on_pcm = audio.functools.partial(audio.media.send_audio, max_bytes=audio.media.tx_cap_for(60))
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 8]))
+        asyncio.run(bridge._pump_pcm())
+        mode[0] = "deliver"
+        assert bridge.flush_pre_answer() == 8
+        assert len(ap.tx_buf) == 1280
+        del ap.tx_buf[:320]  # pacer drained 40 ms -> 960 B left
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([loud * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert len(ap.tx_buf) == 1440  # all nine frames retained
+
+        # The 120 ms trigger itself fits the Hub cap. A 60 ms burst can
+        # arrive before the first pacer tick and must preserve the first word.
+        ap.tx_buf.clear()
+        bridge._pre_answer_buf.extend([loud] * 6)
+        assert bridge.flush_pre_answer() == 6
+        other = struct.pack("<160h", *([1000, -1000] * 80))
+        bridge._talk_proc = types.SimpleNamespace(stdout=ChunkedStdout([other * 3]))
+        asyncio.run(bridge._pump_pcm())
+        assert ap.tx_buf == audio.media.ulaw_encode(loud * 6 + other * 3)
+
+
+class TestStandingTalkBacklog:
+    """Voice comes in as fast as it goes out: what a network stall piles up in
+    the Talk queue used to stay there until Talk was released."""
+
+    LOUD = struct.pack("<160h", *([4000, -4000] * 80))
+    QUIET = bytes(320)
+
+    def _run(self, monkeypatch, ptime, speech, stall=0.12, seconds=6.0):
+        """The bridge and a 20 ms pacer on a fake clock: one stall after 1 s.
+        Returns (backlog in ms ahead of each packet, loud frames in, loud out)."""
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(audio.time, "monotonic", lambda: clock["t"])
+        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_enabled=True, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
+        monkeypatch.setattr(audio.media, "audio_proto", ap)
+        cap = audio.media.tx_cap_for(ptime)
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._on_pcm = (audio.media.send_audio if cap <= audio.media._TX_MAX
+                          else functools.partial(audio.media.send_audio, max_bytes=cap))
+        bridge.stats = {"pcm_frames": 0}
+        per_packet, slots = ptime // 20, int(seconds / 0.02)
+        ahead, held, loud_in, loud_out = [], [], 0, 0
+        loud_ulaw = audio.media.ulaw_encode(self.LOUD)
+        for slot in range(slots):
+            clock["t"] += 0.02
+            if slot % per_packet == 0:
+                held.append([speech(slot + i) for i in range(per_packet)])
+            if not 1.0 <= slot * 0.02 < 1.0 + stall:
+                for packet in held:
+                    ahead.append((slot * 0.02, len(ap.tx_buf) / 8))
+                    for i, loud in enumerate(packet):
+                        loud_in += loud
+                        bridge._forward_live_pcm(self.LOUD if loud else self.QUIET,
+                                                 burst_remaining_ulaw=(per_packet - 1 - i) * 160)
+                held = []
+            frame = bytes(ap.tx_buf[:160])
+            del ap.tx_buf[:160]
+            loud_out += frame == loud_ulaw
+        return ahead, loud_in, loud_out + ap.tx_buf.count(loud_ulaw), bridge
+
+    @pytest.mark.parametrize("ptime, one_packet", [(20, 20), (60, 60)])
+    def test_the_pauses_between_words_drain_it(self, monkeypatch, ptime, one_packet):
+        # 400 ms of speech, 100 ms of pause.
+        ahead, loud_in, loud_out, _ = self._run(monkeypatch, ptime, lambda s: s % 25 < 20)
+        after = [ms for t, ms in ahead if 1.2 <= t < 1.4]
+        settled = [ms for t, ms in ahead if t >= 3.0]
+        assert min(after) > one_packet, "the stall left a backlog"
+        assert max(settled) <= one_packet
+        clipped = max(0, 0.12 * 1000 - audio.media.tx_cap_for(ptime) / 8) / 20 + 3
+        assert loud_in - loud_out <= clipped, "only the queue's cap cuts speech, never the drain"
+
+    @pytest.mark.parametrize("ptime", [20, 60])
+    def test_speech_without_a_pause_is_never_cut(self, monkeypatch, ptime):
+        ahead, _, _, bridge = self._run(monkeypatch, ptime, lambda _s: True)
+        assert bridge._backlog_draining, "it waits for a pause"
+        assert bridge.stats["pcm_frames"] == int(6.0 / 0.02) // (ptime // 20) * (ptime // 20)
+
+    @pytest.mark.parametrize("ptime", [20, 60])
+    def test_an_ordinary_schedule_drops_nothing(self, monkeypatch, ptime):
+        _, _, _, bridge = self._run(monkeypatch, ptime, lambda s: s % 25 < 20, stall=0)
+        assert bridge.stats["pcm_frames"] == int(6.0 / 0.02)
+
+    def test_a_backlog_that_passes_by_itself_is_left_alone(self, monkeypatch):
+        """Under TALK_BACKLOG_S it is jitter: the clock restarts."""
+        clock = {"t": 50.0}
+        monkeypatch.setattr(audio.time, "monotonic", lambda: clock["t"])
+        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_buf=bytearray(480),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
+        monkeypatch.setattr(audio.media, "audio_proto", ap)
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge._on_pcm = audio.media.send_audio
+        assert not bridge._drain_standing_backlog(self.QUIET)
+        clock["t"] += 0.4
+        assert not bridge._drain_standing_backlog(self.QUIET)
+        ap.tx_buf[:] = bytes(160)
+        assert not bridge._drain_standing_backlog(self.QUIET)
+        ap.tx_buf[:] = bytes(480)
+        clock["t"] += 0.4
+        assert not bridge._drain_standing_backlog(self.QUIET)
+        clock["t"] += 0.5
+        assert not bridge._drain_standing_backlog(self.LOUD)
+        assert bridge._drain_standing_backlog(self.QUIET)
+        bridge.clear_pre_answer()
+        assert not bridge._drain_standing_backlog(self.QUIET), "a new press starts afresh"
+
+    def test_another_destination_or_no_call_is_not_touched(self, monkeypatch):
+        got = []
+        bridge = audio.AudioBridge.__new__(audio.AudioBridge)
+        bridge.stats = {"pcm_frames": 0}
+        bridge._on_pcm = got.append
+        monkeypatch.setattr(audio.media, "audio_proto", types.SimpleNamespace(tx_buf=bytearray(640),
+                                tx_over={}, tx_owner=audio.media._NOBODY))
+        bridge._backlog_since, bridge._backlog_draining = 0.0, True
+        bridge._forward_live_pcm(self.QUIET)
+        monkeypatch.setattr(audio.media, "audio_proto", None)
+        bridge._forward_live_pcm(self.QUIET)
+        assert got == [self.QUIET] * 2

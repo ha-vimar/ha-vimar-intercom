@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 
 from . import media_handler as media
+from . import perf_trace as trace
 from .homekit_audio import _MASK32, _Datagrams, _signed16, _signed32, is_rtcp
 from .srtp import SRTCPContext, SRTPContext
 
@@ -83,6 +84,8 @@ def _ssrc(packet: bytes) -> int:
 class DirectVideo:
     """A video session to one phone, from the port we gave it."""
 
+    trace_ref = trace.NO_CALL    # the view, for the trace
+
     def __init__(self, sock: socket.socket, phone_addr: tuple[str, int],
                  srtp_key_b64: str, ssrc: int, payload_type: int) -> None:
         self._sock = sock
@@ -101,6 +104,13 @@ class DirectVideo:
         self._anchor: tuple[int, int] | None = None
         self._last_ts: int | None = None
         self._last_seq: int | None = None
+        # Bit n records a protected packet n positions behind the high water
+        # mark, independent of sendto success and NACK cache insertion order.
+        self._protected_window = 0
+        # Per-source minimum outgoing sequence floor (set after synthetic prefix
+        # or source switch) so late opening packets from before the source start
+        # can never reuse an already-encrypted SRTP packet index.
+        self._source_min_seq: int | None = None
         self._last_wall = 0.0
         self._last_pkt_mono: float | None = None
         # Stream minimum-delay wall-clock baseline (our_ts, monotonic_s):
@@ -150,6 +160,8 @@ class DirectVideo:
         group and anchoring to the live stream, or a packet is lost."""
         prefix = prefix or []
         packets = list(prefix) + list(backlog)
+        if trace.ON:
+            trace.event("video", "begin", self.trace_ref, packets=len(packets))
         if backlog:
             first_seq = _seq(backlog[0])
             k = 0
@@ -160,8 +172,13 @@ class DirectVideo:
                     k += 1
             for i, pkt in enumerate(prefix):
                 # The prefix (SPS+PPS that we add) goes right before it.
-                self._send(pkt, self._ts_map[_ts(pkt)],
-                           (first_seq + self._seq_off - len(prefix) + i) & 0xFFFF)
+                self._send(
+                    pkt, self._ts_map[_ts(pkt)],
+                    (first_seq + self._seq_off - len(prefix) + i) & 0xFFFF,
+                    allow_prefix=True,
+                )
+            if prefix:
+                self._source_min_seq = (first_seq + self._seq_off) & 0xFFFF
             for pkt in backlog:
                 self._send(pkt, self._ts_map[_ts(pkt)])
             last = backlog[-1]
@@ -176,21 +193,114 @@ class DirectVideo:
         self._send_sr()
         self._sr_task = asyncio.get_running_loop().create_task(self._sr_loop())
 
+    def switch_source(self, backlog: list[bytes], prefix: list[bytes] | None = None) -> None:
+        """Seamlessly switch DirectVideo to a replacement H.264 RTP source
+        (new transcoder, direct panel fallback, or 180-ring video upgrade).
+
+        Preserves our outgoing SSRC, monotonic SRTP sequence numbers, and
+        NACK retransmission cache; compresses the replacement GOP into adjacent
+        90 kHz ticks starting immediately after the previous live frame (rather
+        than replaying the historical GOP span onto the live timeline); anchors
+        subsequent live packets to the replacement GOP's end; and sends an
+        immediate RTCP Sender Report so iOS/HomeHub lip-sync stays locked.
+        """
+        prefix = list(prefix or [])
+        backlog = list(backlog)
+        packets = prefix + backlog
+        if trace.ON:
+            trace.event("video", "switch_source", self.trace_ref, packets=len(packets))
+        prev_ssrc = self._panel_ssrc
+        now = time.monotonic()
+
+        if self._last_ts is None:
+            base_ts = self._ts_base
+        else:
+            elapsed_ticks = (
+                round(max(0.0, now - self._last_pkt_mono) * _VIDEO_CLOCK)
+                if self._last_pkt_mono is not None else _FRAME_TICKS
+            )
+            step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, elapsed_ticks))
+            base_ts = (self._last_ts + step) & _MASK32
+
+        self._ts_map.clear()
+        if backlog:
+            new_ssrc = _ssrc(backlog[-1])
+            if prev_ssrc is not None and new_ssrc != prev_ssrc:
+                self._old_ssrc = prev_ssrc
+                self._old_until = now + OLD_STREAM_GRACE
+            first_seq = _seq(backlog[0])
+            if self._last_seq is not None:
+                # Start strictly one sequence past the highest packet already
+                # encrypted so we never reuse an SRTP index (AES-CTR IV).
+                next_seq = (self._last_seq + 1) & 0xFFFF
+                prefix_base = next_seq
+                self._seq_off = (next_seq + len(prefix) - first_seq) & 0xFFFF
+            else:
+                prefix_base = (first_seq + self._seq_off - len(prefix)) & 0xFFFF
+            k = 0
+            for pkt in packets:
+                panel_ts = _ts(pkt)
+                if panel_ts not in self._ts_map:
+                    self._ts_map[panel_ts] = (base_ts + k) & _MASK32
+                    k += 1
+            for i, pkt in enumerate(prefix):
+                self._send(
+                    pkt, self._ts_map[_ts(pkt)],
+                    (prefix_base + i) & 0xFFFF,
+                    allow_prefix=True,
+                )
+            # Fence the new source's outgoing sequence space at backlog[0] so
+            # late opening packets (e.g. reordered SPS/PPS with panel_seq <
+            # backlog[0]) can never collide with synthetic prefix or prior-stream
+            # SRTP indices.
+            self._source_min_seq = (first_seq + self._seq_off) & 0xFFFF
+            for pkt in backlog:
+                self._send(pkt, self._ts_map[_ts(pkt)])
+            last = backlog[-1]
+            self._anchor = (_ts(last), self._ts_map[_ts(last)])
+            self._panel_max_seq = _seq(last)
+            self._panel_ssrc = new_ssrc
+            self._clock_base_ts = self._last_ts
+            self._clock_base_at = self._last_pkt_mono
+            self.stats["backlog"] += len(packets)
+            self._send_sr()
+        else:
+            # Switching before the new source has a cached GOP: fence off the
+            # old SSRC and defer the SR until the first replacement packet
+            # arrives and advances the RTP clock by bounded elapsed wall time.
+            if prev_ssrc is not None:
+                self._old_ssrc = prev_ssrc
+                self._old_until = now + OLD_STREAM_GRACE
+            self._panel_ssrc = None
+            self._anchor = None
+            self._panel_max_seq = None
+            self._clock_base_ts = None
+            self._clock_base_at = None
+
+        if self._sr_task is None:
+            self._sr_task = asyncio.get_running_loop().create_task(self._sr_loop())
+
     def on_live(self, packet: bytes) -> None:
         """A live packet from the panel, as it arrives."""
         if len(packet) < 12:
             return
         ssrc = _ssrc(packet)
         ssrc_swapped = False
+        if ssrc == self._old_ssrc and ssrc != self._panel_ssrc and time.monotonic() < self._old_until:
+            # A late packet of the stream we just left. Followed, it
+            # re-anchored our clock to the old stream and the next packet
+            # of the new one re-anchored it back: two jumps per straggler.
+            self.stats["late_dropped"] += 1
+            return
         if self._panel_ssrc is None:
-            self._panel_ssrc = ssrc
+            if self._last_ts is not None or self._last_seq is not None:
+                # Arriving after switch_source([]) on an already-live session:
+                # continue our outgoing sequence and clock smoothly.
+                self._follow_new_stream(packet)
+                ssrc_swapped = True
+            else:
+                self._panel_ssrc = ssrc
         elif ssrc != self._panel_ssrc:
-            if ssrc == self._old_ssrc and time.monotonic() < self._old_until:
-                # A late packet of the stream we just left. Followed, it
-                # re-anchored our clock to the old stream and the next packet
-                # of the new one re-anchored it back: two jumps per straggler.
-                self.stats["late_dropped"] += 1
-                return
             self._follow_new_stream(packet)
             ssrc_swapped = True
         seq = _seq(packet)
@@ -205,7 +315,9 @@ class DirectVideo:
             self._anchor = (panel_ts, self._ts_base)
         anchor_panel, anchor_ours = self._anchor
         delta = (panel_ts - anchor_panel) & _MASK32
-        if not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None:
+        clock_reanchored = False
+        if (not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None
+                and self._clock_base_at is not None and self._clock_base_ts is not None):
             now = time.monotonic()
             dt_wall = max(0.0, now - self._last_pkt_mono)
             expected = round(dt_wall * _VIDEO_CLOCK)
@@ -245,6 +357,7 @@ class DirectVideo:
                     self._clock_base_at = now
                     anchor_panel, anchor_ours = self._anchor
                     delta = 0
+                    clock_reanchored = True
                     _LOGGER.info(
                         "HomeKit: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
                         (dt_rtp - expected) / _VIDEO_CLOCK,
@@ -263,7 +376,11 @@ class DirectVideo:
             self.stats["late_dropped"] += 1
             return
         self._send(packet, (anchor_ours + delta) & _MASK32)
-        if not self._sr_sent:
+        if not self._sr_sent or ssrc_swapped or clock_reanchored:
+            # Refresh the NTP↔RTP Sender Report immediately on the first packet,
+            # on a transcoder/panel SSRC swap, or after a same-SSRC clock
+            # re-anchor so iOS/HomeHub does not wait up to SR_INTERVAL (2 s)
+            # with a stale lip-sync mapping.
             self._send_sr()
 
     def _follow_new_stream(self, packet: bytes) -> None:
@@ -274,13 +391,24 @@ class DirectVideo:
         carries on from where it was, one frame later."""
         _LOGGER.info("HomeKit: the panel video restarted (SSRC %08x → %08x), following it",
                      self._panel_ssrc or 0, _ssrc(packet))
-        self._old_ssrc, self._old_until = self._panel_ssrc, time.monotonic() + OLD_STREAM_GRACE
+        if self._panel_ssrc is not None:
+            self._old_ssrc, self._old_until = self._panel_ssrc, time.monotonic() + OLD_STREAM_GRACE
         self._panel_ssrc = _ssrc(packet)
-        next_ts = (self._ts_base if self._last_ts is None
-                   else (self._last_ts + _FRAME_TICKS) & _MASK32)
+        if self._last_ts is None:
+            next_ts = self._ts_base
+        else:
+            now = time.monotonic()
+            elapsed_ticks = (
+                round(max(0.0, now - self._last_pkt_mono) * _VIDEO_CLOCK)
+                if self._last_pkt_mono is not None else _FRAME_TICKS
+            )
+            step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, elapsed_ticks))
+            next_ts = (self._last_ts + step) & _MASK32
         self._anchor = (_ts(packet), next_ts)
         if self._last_seq is not None:
-            self._seq_off = (self._last_seq + 1 - _seq(packet)) & 0xFFFF
+            next_seq = (self._last_seq + 1) & 0xFFFF
+            self._seq_off = (next_seq - _seq(packet)) & 0xFFFF
+            self._source_min_seq = next_seq
         self._ts_map.clear()
         self._panel_max_seq = None
         self._clock_base_ts = None
@@ -301,7 +429,8 @@ class DirectVideo:
             if self.stats["upstream_missing"]:
                 self.stats["upstream_missing"] -= 1
 
-    def _send(self, packet: bytes, our_ts: int, our_seq: int | None = None) -> None:
+    def _send(self, packet: bytes, our_ts: int, our_seq: int | None = None,
+              *, allow_prefix: bool = False) -> None:
         if self._tr is None:
             return
         if our_seq is None:
@@ -309,21 +438,36 @@ class DirectVideo:
         payload = rtp_payload(packet)
         if not payload:
             return
+        if not allow_prefix:
+            # Guarantee unique SRTP packet indices across source migrations,
+            # synthetic prefixes, and late opening SPS/PPS packets before
+            # invoking SRTP AES-CTR encryption (protect).
+            if self._source_min_seq is not None:
+                if _signed16(our_seq - self._source_min_seq) < 0:
+                    self.stats["late_dropped"] += 1
+                    return
+                if (self._last_seq is not None
+                        and _signed16(self._last_seq - self._source_min_seq) > SENT_KEEP * 2):
+                    self._source_min_seq = None
+        advance = 1 if self._last_seq is None else _signed16(our_seq - self._last_seq)
+        if advance <= -SENT_KEEP or (advance <= 0 and self._protected_window & (1 << -advance)):
+            self.stats["late_dropped"] += 1
+            return
         rtp = (bytes([0x80, (packet[1] & 0x80) | self._pt])
                + struct.pack("!HII", our_seq, our_ts, self._ssrc) + payload)
         srtp = self._srtp.protect(rtp)
-        # Track the HIGHEST emitted seq/ts monotonically: a late reordered
-        # packet arriving right before an SSRC switch must never pull _last_seq
-        # backwards, or _follow_new_stream would reuse already-encrypted SRTP
-        # sequence numbers (AES-CTR IV reuse + libsrtp replay drops on the new
-        # SPS/PPS/IDR) and _sender_report would jump backwards.
-        if self._last_seq is None or _signed16(our_seq - self._last_seq) > 0:
+        if advance > 0:
             self._last_seq = our_seq
+            self._protected_window = ((self._protected_window << advance) | 1) & ((1 << SENT_KEEP) - 1)
+        else:
+            self._protected_window |= 1 << -advance
         try:
             self._tr.sendto(srtp, self._phone)
         except OSError as err:
             _LOGGER.debug("HomeKit: video RTP send failed: %s", err)
             return
+        if trace.ON:
+            trace.rtp("video", "to_phone", rtp, _VIDEO_CLOCK, self.trace_ref, video=True)
         if not self.stats["packets"] and self.on_first_packet:
             try:
                 self.on_first_packet()
@@ -343,8 +487,12 @@ class DirectVideo:
                 self._clock_base_at = self._last_pkt_mono
 
     def _sender_report(self) -> bytes:
+        # Extrapolate RTP timestamp using monotonic elapsed time so an NTP
+        # wall-clock adjustment cannot jump or rewind the reported RTP clock,
+        # while stamping the NTP wall-clock header from time.time().
         now = time.time()
-        rtp_now = (self._last_ts + int((now - self._last_wall) * _VIDEO_CLOCK)) & _MASK32
+        dt = max(0.0, time.monotonic() - self._last_pkt_mono) if self._last_pkt_mono is not None else 0.0
+        rtp_now = (self._last_ts + int(dt * _VIDEO_CLOCK)) & _MASK32
         frac = int((now % 1) * (1 << 32)) & _MASK32
         return struct.pack("!BBHIIIIII", 0x80, 200, 6, self._ssrc,
                            (int(now) + _NTP_EPOCH) & _MASK32, frac, rtp_now,
@@ -360,6 +508,8 @@ class DirectVideo:
             except OSError as err:
                 _LOGGER.debug("HomeKit: video RTCP SR send failed: %s", err)
                 return
+            if trace.ON and not self._sr_sent:
+                trace.event("video", "first_report_sent", self.trace_ref)
             self._sr_sent = True
 
     async def _sr_loop(self) -> None:
@@ -386,6 +536,8 @@ class DirectVideo:
             if pt == 206 and fmt in (1, 4):   # PLI, FIR: "send me a keyframe"
                 name = "PLI" if fmt == 1 else "FIR"
                 self.stats["keyframe_requests"] += 1
+                if trace.ON:
+                    trace.event("video", "keyframe_request", self.trace_ref)
                 if self.stats["keyframe_requests"] <= 3:
                     _LOGGER.info("HomeKit: the phone asks for a keyframe (%s)", name)
             elif pt == 205:
@@ -445,6 +597,8 @@ class DirectVideo:
             return
         kbps = max(1, lowest_bps // 1000)
         self.stats["tmmbr_last_kbps"] = kbps
+        if trace.ON:
+            trace.event("video", "bitrate_request", self.trace_ref, kbps=kbps)
         prev_min = self.stats["tmmbr_min_kbps"]
         self.stats["tmmbr_min_kbps"] = kbps if prev_min is None else min(prev_min, kbps)
         if self.on_tmmbr:
@@ -462,6 +616,8 @@ class DirectVideo:
                 return
             if struct.unpack_from("!I", packet, off)[0] != self._ssrc:
                 continue
+            if trace.ON:
+                trace.phone_report("video", packet[off:off + 24], _VIDEO_CLOCK, self.trace_ref)
             self.stats["rr_fraction_lost"] = packet[off + 4]
             # RFC 3550 §6.4.1: 24-bit signed two's-complement cumulative lost
             # (can be negative when duplicate packets arrive).
@@ -492,6 +648,10 @@ class DirectVideo:
             self._tr.close()
             self._tr = None
         st = self.stats
+        if trace.ON:
+            trace.event("video", "stop", self.trace_ref, **{
+                k: v for k, v in st.items() if k != "rtcp_in" and v is not None})
+            trace.end(self.trace_ref, "video")
         tmmbr_info = (
             f" | TMMBR min={st['tmmbr_min_kbps']}k last={st['tmmbr_last_kbps']}k"
             if st["tmmbr_last_kbps"] is not None else ""

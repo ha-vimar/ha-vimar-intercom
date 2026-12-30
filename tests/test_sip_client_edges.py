@@ -1311,3 +1311,79 @@ def test_an_orphan_answer_with_an_unreadable_cseq_still_gets_its_ack(net, monkey
     assert "CSeq: 500 ACK\r\n" in ack
     asyncio.run(sip._close_orphan_invite(200, hdrs))
     assert any(m.startswith("BYE ") and "CSeq: 501 BYE\r\n" in m for m in net.sent)
+
+
+# ─── The first reconnect attempt ─────────────────────────────────────────────
+
+def _reconnect_delays(monkeypatch, *, local_udp, up_for, outcomes=(True,), rounds=1):
+    """The waits _reconnect() makes, on a fake clock. `up_for`: how long the
+    connection had been up (None: there was none)."""
+    waits, results = [], list(outcomes)
+
+    async def _sleep(seconds):
+        waits.append(seconds)
+
+    async def _connect():
+        pass    # not the real one: it would record a new connection time
+
+    async def _register():
+        return results.pop(0)
+
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", local_udp)
+    monkeypatch.setattr(sip, "writer", None)
+    monkeypatch.setattr(sip, "connect", _connect)
+    monkeypatch.setattr(sip, "do_register", _register)
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    monkeypatch.setattr(sip.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(sip, "_tls_connected_at", None if up_for is None else 1000.0 - up_for)
+    for _ in range(rounds):
+        asyncio.run(sip._reconnect())
+    return waits
+
+
+@pytest.mark.parametrize("up_for, first", [(3600, 0.1), (30, 0.1), (29.9, 2), (0, 2), (None, 2)])
+def test_only_a_cloud_connection_that_had_held_reconnects_at_once(monkeypatch, up_for, first):
+    assert _reconnect_delays(monkeypatch, local_udp=False, up_for=up_for) == [first]
+
+
+def test_the_later_attempts_and_the_next_round_back_off_as_before(monkeypatch):
+    waits = _reconnect_delays(monkeypatch, local_udp=False, up_for=3600,
+                              outcomes=[False] * 10, rounds=2)
+    assert waits == [0.1, 4, 8, 16, 32, 2, 4, 8, 16, 32], "one connection, one fast attempt"
+
+
+def test_local_udp_keeps_its_reconnect_delays(monkeypatch):
+    waits = _reconnect_delays(monkeypatch, local_udp=True, up_for=3600, outcomes=[False] * 5)
+    assert waits == [2, 4, 8, 16, 32]
+    assert sip._tls_connected_at is not None, "cloud state, left alone"
+
+
+def test_reset_state_forgets_the_connection_time(monkeypatch):
+    monkeypatch.setattr(sip, "_tls_connected_at", 5.0)
+    sip.reset_state()
+    assert sip._tls_connected_at is None
+
+
+@pytest.mark.parametrize("replaced, pauses", [(True, []), (False, [2])])
+def test_the_reader_pauses_after_an_error_only_without_a_new_connection(monkeypatch, replaced, pauses):
+    """The pause also delayed reading the answer to the REGISTER that the
+    reconnect had just sent, 2 s on every link lost with a socket error."""
+    waits = []
+
+    async def _sleep(seconds):
+        waits.append(seconds)
+
+    new = _Reader([asyncio.CancelledError()])
+    old = _Reader([ConnectionResetError("gone"), asyncio.CancelledError()])
+
+    async def _reconnected():
+        if replaced:
+            monkeypatch.setattr(sip, "reader", new)
+
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(sip, "reader", old)
+    monkeypatch.setattr(sip, "_reconnect_from_reader", _reconnected)
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sip.reader_task())
+    assert waits == pauses

@@ -677,3 +677,224 @@ def test_network_stall_and_delayed_burst_does_not_shift_clock(rig, monkeypatch, 
     assert "clock jumped by" in caplog.text
     assert (ts(rtp2[2]) - ts(rtp2[1])) & 0xFFFFFFFF == int(0.1 * 90000)
 
+
+def test_immediate_sr_on_ssrc_swap_and_clock_reanchor_and_monotonic_delta(rig, monkeypatch):
+    """After an SSRC swap (e.g. transcoder migration) or same-SSRC clock jump,
+    DirectVideo emits an RTCP SR right away instead of waiting up to SR_INTERVAL.
+    Also verifies _sender_report uses monotonic elapsed time immune to NTP steps."""
+    dv, received, run, _phone, _ours, _loop = rig
+    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    run(dv.begin, [], [])
+    at(100.0, dv.on_live, panel(10, 90000, IDR_A, marker=True, ssrc=0x1111))
+    _, rtcp0 = received()
+    assert len(rtcp0) == 1 and rtcp0[0][1] == 200
+
+    # SSRC swap emits a fresh SR immediately.
+    at(100.05, dv.on_live, panel(1, 5000, IDR_A, marker=True, ssrc=0x2222))
+    _, rtcp1 = received()
+    assert len(rtcp1) == 1 and rtcp1[0][1] == 200
+
+    # Same-SSRC +20 s clock jump re-anchor also emits a fresh SR immediately.
+    at(100.10, dv.on_live, panel(2, 5000 + 20 * 90000, P1, marker=True, ssrc=0x2222))
+    _, rtcp2 = received()
+    assert len(rtcp2) == 1 and rtcp2[0][1] == 200
+
+    # NTP wall-clock backward step does not corrupt RTP extrapolation in _sender_report.
+    mono = [500.0]
+    wall = [1_700_000_000.0]
+    monkeypatch.setattr(video.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(video.time, "time", lambda: wall[0])
+    dv._last_ts = 100000
+    dv._last_pkt_mono = mono[0]
+    mono[0] = 500.25
+    wall[0] = 1_699_999_900.0
+    sr = dv._sender_report()
+    assert struct.unpack_from("!I", sr, 16)[0] == 100000 + int(0.25 * 90000)
+
+
+def test_switch_source_compresses_replacement_gop_keeps_seq_nack_and_sends_sr(rig, monkeypatch):
+    """Switching sources mid-stream must compress an 800 ms replacement GOP
+    onto adjacent 90 kHz ticks (~66.8 ms advance instead of 866.7 ms), keep
+    SSRC + monotonic SRTP seqs + pre-switch NACK cache, drop old-SSRC
+    stragglers, and emit an immediate RTCP Sender Report."""
+    dv, received, run, phone, ours, loop = rig
+    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    clock = [200.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    at(200.0, dv.begin, [panel(10, 90000, IDR_A, marker=True, ssrc=0x1111)], [])
+    at(200.0 + 1 / 15, dv.on_live, panel(11, 96000, P1, marker=True, ssrc=0x1111))
+    before_rtp, _ = received()
+    assert len(before_rtp) == 2
+    first_sent_seq = seq(before_rtp[0])
+    last_before_seq = seq(before_rtp[-1])
+    last_before_ts = ts(before_rtp[-1])
+
+    # Replacement GOP from a new encoder SSRC spanning 800 ms (13 frames @ 15 fps).
+    new_gop = [
+        panel(500 + i, 1000 + i * 6000, IDR_A if i == 0 else P1, marker=True, ssrc=0x2222)
+        for i in range(13)
+    ]
+    at(200.0 + 1 / 15 + 0.005, dv.switch_source, new_gop, [])
+    # Old-SSRC straggler must be dropped during OLD_STREAM_GRACE.
+    at(200.0 + 1 / 15 + 0.01, dv.on_live, panel(12, 102000, P2, marker=True, ssrc=0x1111))
+    # First live packet after the replacement GOP advances cleanly by 6000 ticks.
+    at(200.0 + 2 / 15, dv.on_live, panel(513, 1000 + 13 * 6000, P2, marker=True, ssrc=0x2222))
+
+    after_rtp, after_rtcp = received()
+    assert dv.stats["late_dropped"] == 1
+    assert len(after_rtp) == 14  # 13 replacement GOP + 1 live
+    assert any(r[1] == 200 for r in after_rtcp), "immediate SR sent on switch_source"
+    # Outgoing SSRC preserved and seqs strictly consecutive across the switch.
+    assert all(struct.unpack_from("!I", p, 8)[0] == SSRC for p in after_rtp)
+    seqs = [last_before_seq] + [seq(p) for p in after_rtp]
+    for prev_s, cur_s in zip(seqs, seqs[1:], strict=False):
+        assert ((cur_s - prev_s) & 0xFFFF) == 1
+    # Replacement GOP compressed: 6000 ticks (1 frame) + 12 adjacent ticks = 6012 ticks (~66.8 ms).
+    gop_advance = (ts(after_rtp[12]) - last_before_ts) & 0xFFFFFFFF
+    assert gop_advance == video._FRAME_TICKS + 12
+    assert ((ts(after_rtp[13]) - ts(after_rtp[12])) & 0xFFFFFFFF) == 6000
+
+    # Pre-switch NACK cache entry is still preserved and retransmitted on NACK.
+    # RFC 4585 NACK: 12-byte header (V/FMT/PT/len + sender SSRC + media SSRC) + 4-byte FCI (PID + BLP).
+    nack = struct.pack("!BBHIIHH", 0x81, 205, 3, 0x5555, SSRC, first_sent_seq, 0)
+    phone.sendto(dv.phone_rtcp.protect(nack), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["nack_we_had"] == 1 and dv.stats["retransmitted"] == 1
+
+    # Empty switch_source([]) across a 1.5 s interruption advances RTP clock by
+    # bounded elapsed wall time (matching SR extrapolation, not fixed 6000 ticks).
+    prev_last_seq = dv._last_seq
+    prev_last_ts = dv._last_ts
+    prev_mono = dv._last_pkt_mono
+    at(prev_mono + 0.05, dv.switch_source, [], [])
+    # No premature SR before replacement packet arrives.
+    _, mid_rtcp = received()
+    assert mid_rtcp == []
+    at(prev_mono + 1.5, dv.on_live, panel(42, 77777, IDR_A, marker=True, ssrc=0x3333))
+    empty_rtp, empty_rtcp = received()
+    assert len(empty_rtp) == 1
+    assert any(r[1] == 200 for r in empty_rtcp)
+    assert ((seq(empty_rtp[-1]) - prev_last_seq) & 0xFFFF) == 1
+    assert ((ts(empty_rtp[-1]) - prev_last_ts) & 0xFFFFFFFF) == round(1.5 * 90000)
+
+
+def test_switch_source_rejects_late_opening_sps_pps_and_preserves_srtp_uniqueness_across_wrap(
+    monkeypatch,
+):
+    """H2: Across 16-bit sequence wraparound with a synthetic STAP-A prefix,
+    late opening SPS/PPS packets arriving with panel_seq < backlog[0] must be
+    dropped BEFORE SRTP encryption (never colliding with the prefix or prior
+    stream indices), while legitimate missing middle fragments still recover
+    and a single persistent SRTP receiver decrypts every packet cleanly."""
+    import base64
+    import os
+    import socket
+
+    from custom_components.vimar_intercom import homekit_media as hkm
+    from custom_components.vimar_intercom.srtp import SRTPContext
+
+    key_b64 = base64.b64encode(os.urandom(30)).decode()
+    phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    phone.bind(("127.0.0.1", 0))
+    phone.setblocking(False)
+    ours = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ours.bind(("127.0.0.1", 0))
+    ours.setblocking(False)
+
+    async def scenario():
+        dv = video.DirectVideo(ours, phone.getsockname(), key_b64, SSRC, PT)
+        # Position outgoing sequence right at the 16-bit wrap boundary (65534).
+        dv._seq_off = (65534 - 10) & 0xFFFF
+        await dv.open()
+        dv.begin([panel(10, 90000, IDR_A, marker=True, ssrc=0x1111)], [])
+        assert dv._last_seq == 65534
+
+        # Replacement GOP has panel_seq 10 and 12 (missing middle fragment 11)
+        # plus synthetic STAP-A prefix (outgoing 65535 -> wrap -> 0, 2).
+        idr0 = panel(10, 5000, IDR_A, ssrc=0x2222)
+        idr2 = panel(12, 5000, IDR_B, marker=True, ssrc=0x2222)
+        stap = hkm._stap_a(SPS, PPS, idr0)
+        dv.switch_source([idr0, idr2], [stap])
+        assert dv._last_seq == 2
+        orig_65535 = dv._sent[65535]
+        orig_65534 = dv._sent[65534]
+
+        # Late opening SPS (seq 9 -> would collide with prefix 65535) and
+        # PPS (seq 8 -> would collide with prior stream 65534) MUST be dropped.
+        dv.on_live(panel(9, 5000, SPS, ssrc=0x2222))
+        dv.on_live(panel(8, 5000, PPS, ssrc=0x2222))
+        # Duplicate of already-sent seq 10 (outgoing 0) MUST also be dropped.
+        dv.on_live(idr0)
+        assert dv.stats["late_dropped"] == 3
+        assert dv._sent[65535] == orig_65535
+        assert dv._sent[65534] == orig_65534
+
+        # Legitimate missing fragment seq 11 (outgoing 1) STILL recovers!
+        dv.on_live(panel(11, 5000, P1, ssrc=0x2222))
+        # Next live frame seq 13 (outgoing 3) flows normally.
+        dv.on_live(panel(13, 11000, P2, marker=True, ssrc=0x2222))
+
+        # Single persistent SRTPContext decrypts EVERY emitted RTP packet with
+        # zero replay rejections and strictly unique outgoing sequence numbers.
+        rx = SRTPContext(key_b64)
+        out_seqs: list[int] = []
+        while True:
+            try:
+                raw = phone.recv(4096)
+            except BlockingIOError:
+                break
+            if video.is_rtcp(raw):
+                continue
+            plain = rx.unprotect(raw)
+            assert plain is not None, "SRTP receiver rejected packet (index reuse / replay!)"
+            out_seqs.append(seq(plain))
+
+        assert out_seqs == [65534, 65535, 0, 2, 1, 3]
+        assert len(set(out_seqs)) == len(out_seqs)
+        await dv.stop()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        phone.close()
+        ours.close()
+
+
+
+def test_sequence_history_survives_send_failure_and_reordered_cache_eviction(rig, monkeypatch):
+    dv, _, run, *_ = rig
+    monkeypatch.setattr(video, "SENT_KEEP", 4)
+    run(dv.begin, [panel(10, 100, P1)], [])
+    for n in (13, 11, 12, 14, 15, 16):
+        dv.on_live(panel(n, 100, P1))
+    # 13 was evicted in insertion order, but is still inside the sequence window.
+    assert (13 + dv._seq_off) & 0xFFFF not in dv._sent
+    dv.on_live(panel(13, 100, P2))
+    assert dv.stats["packets"] == 7
+
+    def fail(*_args):
+        raise OSError("send failed")
+
+    run(dv.switch_source, [], [])
+    with monkeypatch.context() as mp:
+        mp.setattr(dv._tr, "sendto", fail)
+        dv.on_live(panel(20, 200, P1, ssrc=2))
+    # The first packet consumed a sequence number even though sendto failed.
+    dv.on_live(panel(20, 200, P2, ssrc=2))
+    dv.on_live(panel(21, 6200, P1, ssrc=2))
+    assert dv.stats["packets"] == 8
+    assert dv.stats["late_dropped"] == 2

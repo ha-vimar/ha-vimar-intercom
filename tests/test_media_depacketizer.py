@@ -864,3 +864,128 @@ def test_losses_in_a_row_hold_a_packet_reorder_wait_once_not_once_each(monkeypat
     held = max(emitted_at[s] - arrived[s] for s in emitted_at)
     assert held <= p.REORDER_WAIT + 0.007, held
     assert len(emitted_at) == len(arrived)
+
+
+def _fua_ts(seq: int, ts: int, *, first: bool = False, last: bool = False, ssrc: int = 0x1234) -> bytes:
+    hdr = (0x65 & 0x1F) | (0x80 if first else 0) | (0x40 if last else 0)
+    return (
+        struct.pack("!BBHII", 0x80, 96, seq, ts, ssrc)
+        + bytes([0x7C, hdr])
+        + seq.to_bytes(2, "big")
+        + b"\xaa" * 20
+    )
+
+
+def _nal_pkt(seq: int, ts: int, nal: bytes, *, ssrc: int = 0x1234) -> bytes:
+    return struct.pack("!BBHII", 0x80, 96, seq, ts, ssrc) + nal
+
+
+def test_reordered_opening_fua_continuation_preserves_opening_idr_and_ps(monkeypatch):
+    """Cloud rings frequently deliver a non-start FU-A fragment (seq 103) a few ms
+    before SPS (100), PPS (101), and FU-A START (102). Buffering the initial
+    continuation briefly and accepting late opening parameter sets once per
+    stream preserves the entire opening IDR for snapshots, WS, and GOP replay."""
+    now = [100.0]
+    monkeypatch.setattr(mh.time, "monotonic", lambda: now[0])
+    p, _, calls = _video_rx()
+    nals: list[bytes] = []
+    p.frame_sink = nals.append
+    p._lost = lambda why: pytest.fail(f"unexpected loss: {why}")
+    fwd, sunk = _consumers(p)
+
+    # Arrival order: FU-A cont 103, cont 104, START 102, PPS 101, SPS 100, END 105
+    packets = [
+        _fua_ts(103, 9000, first=False, last=False),
+        _fua_ts(104, 9000, first=False, last=False),
+        _fua_ts(102, 9000, first=True, last=False),
+        _nal_pkt(101, 9000, _PPS),
+        _nal_pkt(100, 9000, _SPS),
+        _fua_ts(105, 9000, first=False, last=True),
+    ]
+    for pkt in packets:
+        now[0] += 0.002
+        p.datagram_received(pkt, p.remote_addr)
+
+    assert not p._drop_until_idr
+    assert p._last_sps == _SPS and p._last_pps == _PPS
+    assert [n[0] & 0x1F for n in nals] == [8, 7, 5]
+    assert [_seq_of(r) for r in p.gop_in_sequence_order()] == [100, 101, 102, 103, 104, 105]
+    # Consumers saw the opening burst in sequence order (102..104 committed sorted)
+    assert fwd[:3] == sunk[:3] == [102, 103, 104]
+    assert calls == [102, 103, 104, 101, 100, 105]
+
+
+def test_late_opening_sps_pps_accepted_once_then_duplicates_ignored():
+    """When FU-A START arrives first (local or cloud), a late opening SPS/PPS
+    (or STAP-A) is latched once; later resent SPS/PPS are still dropped so they
+    cannot disturb _gop."""
+    p, _, _ = _video_rx()
+    nals: list[bytes] = []
+    p.frame_sink = nals.append
+
+    p.datagram_received(_fua_ts(102, 9000, first=True, last=False), p.remote_addr)
+    assert not p._init_buf  # ordered/start packet pays zero buffering delay
+    stap = bytes([0x78]) + struct.pack("!H", len(_SPS)) + _SPS + struct.pack("!H", len(_PPS)) + _PPS
+    p.datagram_received(_nal_pkt(101, 9000, stap), p.remote_addr)
+    p.datagram_received(_fua_ts(103, 9000, first=False, last=True), p.remote_addr)
+    assert [n[0] & 0x1F for n in nals] == [7, 8, 5]
+    assert p._got_inband_sps and p._got_inband_pps
+
+    # Duplicate SPS/PPS/STAP-A later must NOT be re-emitted or touch _gop.
+    gop_snapshot = list(p._gop)
+    p.datagram_received(_nal_pkt(100, 9000, _SPS), p.remote_addr)
+    p.datagram_received(_nal_pkt(101, 9000, stap), p.remote_addr)
+    assert [n[0] & 0x1F for n in nals] == [7, 8, 5]
+    assert p._gop == gop_snapshot
+
+
+def test_init_buf_flushes_on_timeout_ssrc_change_and_far_stray(monkeypatch):
+    """If the stream genuinely starts with an orphaned FU-A continuation (start
+    lost), _init_buf flushes once INIT_REORDER_WAIT elapses, drops stale
+    fragments on SSRC change, and ignores far-ahead stray continuations."""
+    now = [100.0]
+    monkeypatch.setattr(mh.time, "monotonic", lambda: now[0])
+    p, _, calls = _video_rx()
+
+    # Orphaned continuation followed by a far stray continuation (ignored) then
+    # a real stream on a different SSRC -> starts cleanly on the new SSRC.
+    p.datagram_received(_fua_ts(10, 1000, ssrc=1), p.remote_addr)
+    p.datagram_received(_fua_ts(10, 1000, ssrc=1), p.remote_addr)  # duplicate ignored
+    p.datagram_received(_fua_ts(5000, 1000, ssrc=1), p.remote_addr)  # far stray ignored
+    assert len(p._init_buf) == 1
+    p.datagram_received(_nal_pkt(20, 2000, _IDR, ssrc=2), p.remote_addr)
+    assert p._ssrc == 2 and calls == [20]
+
+    # Timeout path: two continuations separated by > INIT_REORDER_WAIT flush.
+    p2, _, calls2 = _video_rx()
+    p2.datagram_received(_fua_ts(51, 3000), p2.remote_addr)
+    now[0] += p2.INIT_REORDER_WAIT + 0.01
+    p2.datagram_received(_fua_ts(50, 3000), p2.remote_addr)
+    assert calls2 == [50, 51] and p2._drop_until_idr
+
+    # Far non-continuation replaces orphaned _init_buf cleanly.
+    p3, _, calls3 = _video_rx()
+    p3.datagram_received(_fua_ts(10, 1000, ssrc=3), p3.remote_addr)
+    p3.datagram_received(_nal_pkt(6000, 2000, _IDR, ssrc=3), p3.remote_addr)
+    assert calls3 == [6000] and not p3._init_buf
+
+
+def test_cache_gop_preserves_pre_start_fua_fragments_sharing_idr_timestamp():
+    """Both before the first IDR (_pre_gop) and on subsequent IDRs (tail of the
+    previous _gop), a continuation fragment arriving ahead of its FU-A START
+    must survive the new GOP reset so gop_in_sequence_order() stays whole."""
+    p, _, _ = _video_rx()
+    # 1. Before first IDR (_gop is None): P-frame, then IDR cont ahead of START.
+    p.datagram_received(_nal_pkt(10, 1000, bytes([0x41, 1])), p.remote_addr)
+    assert p._gop is None
+    p.datagram_received(_fua_ts(12, 4000, first=False, last=False), p.remote_addr)
+    p.datagram_received(_fua_ts(11, 4000, first=True, last=False), p.remote_addr)
+    p.datagram_received(_fua_ts(13, 4000, first=False, last=True), p.remote_addr)
+    assert [_seq_of(r) for r in p.gop_in_sequence_order()] == [11, 12, 13]
+
+    # 2. Mid-call (prior _gop active at ts=4000): next IDR cont arrives before START.
+    p.datagram_received(_nal_pkt(14, 7000, bytes([0x41, 2])), p.remote_addr)
+    p.datagram_received(_fua_ts(16, 10000, first=False, last=False), p.remote_addr)
+    p.datagram_received(_fua_ts(15, 10000, first=True, last=False), p.remote_addr)
+    p.datagram_received(_fua_ts(17, 10000, first=False, last=True), p.remote_addr)
+    assert [_seq_of(r) for r in p.gop_in_sequence_order()] == [15, 16, 17]

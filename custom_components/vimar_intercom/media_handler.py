@@ -225,6 +225,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         self.rtp_ts = random.randint(0, 2**32 - 1)
         self.rtp_ssrc = random.randint(0, 2**32 - 1)
         self.pkt_count = 0
+        self.last_rx_at: float | None = None
         self._srtp_fail = 0
         self.srtp_rx: SRTPContext | None = None
         self.srtp_tx: SRTPContext | None = None
@@ -293,6 +294,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
                 _LOGGER.exception("Audio RTP sink failed")
         payload = rtp[hlen:end]
         self.pkt_count += 1
+        self.last_rx_at = time.monotonic()
         if self.pkt_count == 1:
             _LOGGER.info("First %s audio from %s (%dB)",
                          "SRTP" if self.srtp_rx else "RTP", addr, len(payload))
@@ -392,6 +394,13 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
 
     # Riceve ogni NAL riassemblato (frame grabber delle foto), se impostato.
     frame_sink = None
+    # RTP metadata for the packet currently being depacketized and the NAL
+    # passed to frame_sink (kept as attributes so frame_sink(nal) and
+    # _depacketize(payload, seq) retain their exact signatures).
+    _pkt_marker = False
+    _pkt_rtp_ts: int | None = None
+    _nal_frame_end = False
+    _nal_rtp_ts: int | None = None
     # Chiamato quando la targa ne manda di diversi: restore_sps_pps salva
     # _ps_by_panel nello storage di HA.
     on_sps_pps = None
@@ -417,6 +426,19 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
     RESYNC_BACK = 5
     BACK_REORDER = 16  # the relay reorders by up to 15 places
 
+    # Cloud SRTP relays frequently reorder the opening keyframe burst so packet
+    # #1 arrives as a non-start FU-A fragment (seq N+2) a few milliseconds ahead
+    # of SPS (N-1), PPS (N), and FU-A START (N+1). Locking ``_next_seq`` to that
+    # continuation immediately drops the preceding start and parameter sets as
+    # ``behind``, wiping the opening IDR (~40% of live 5G rings) and stalling
+    # snapshots/video ~3 s until the next keyframe. While ``_next_seq`` is None,
+    # buffer initial FU-A continuations until a packet that can start a stream
+    # arrives (SPS/PPS/STAP-A/single NAL/FU-A START) or this tiny cap/timeout
+    # expires. Ordered streams (local UDP and well-ordered cloud) bypass this
+    # buffer completely with 0 ms overhead.
+    INIT_REORDER_WAIT = 0.04
+    INIT_REORDER_MAX = 16
+
     # Cap on a single FU-A reassembly buffer (a 720p/1080p IDR is ~30-120 KB;
     # 512 KB prevents unbounded memory growth if a peer streams fragments
     # without an END marker) and maximum assembly lifetime.
@@ -427,6 +449,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         self.transport = None
         self.remote_addr = None
         self.pkt_count = 0
+        self.last_rx_at: float | None = None
         self.srtp_rx: SRTPContext | None = None
         # Forward plain RTP (H.264) to the AV ffmpeg only while it's running.
         # Enabled by av_stream.av_subscribe(), disabled by stop_av_ffmpeg() so we
@@ -445,6 +468,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # glielo rimanda quando l'inoltro si accende.
         self._gop: list[bytes] | None = None
         self._gop_ts = None
+        self._pre_gop: list[bytes] = []
+        self._pre_gop_ts: int | None = None
         # FU-A reassembly buffer
         self._fua_buf = bytearray()
         self._fua_started = False
@@ -461,6 +486,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # risoluzioni diverse, e con l'SPS dell'altra ffmpeg decodifica spazzatura.
         self._last_sps = None
         self._last_pps = None
+        self._got_inband_sps = False
+        self._got_inband_pps = False
         self.panel: str | None = None                      # targa di questa chiamata
         self._ps_by_panel: dict[str, tuple[bytes, bytes]] = {}
         self._sps_pps_sent = False  # True after first SPS+PPS pair sent
@@ -473,6 +500,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         self._drop_until_idr = False      # buco (coda WS piena, pacchetto perso): via i P fino all'IDR
         self._keyframe_at = 0.0           # ultimo keyframe chiesto per un pacchetto perso
         # RTP reorder buffer — fixes out-of-order UDP packets
+        self._init_buf: list[tuple[int, int, bytes, bytes, float]] = []
         self._reorder_buf = {}  # seq -> (payload, arrival time), in arrival order
         self._next_seq = None   # next expected sequence number
         self._top = None        # newest sequence number accepted
@@ -561,6 +589,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
             return
 
         self.pkt_count += 1
+        self.last_rx_at = time.monotonic()
         if self.pkt_count == 1:
             _LOGGER.info("First video RTP from %s (%dB)", addr, len(rtp))
         if self.pkt_count <= 3 or self.pkt_count % 200 == 0:
@@ -585,18 +614,58 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         except OSError:
             pass
 
+    def _deliver_rtp(self, rtp: bytes, payload: bytes) -> None:
+        """Fan a validated, non-duplicate RTP packet out to /av, GOP cache, and sinks."""
+        if not rtp:
+            return
+        if self.forward_av:  # ffmpeg is up and listening (/av)
+            self._forward_av(rtp)
+        self._cache_gop(rtp, payload)
+        for sink in tuple(self.rtp_sinks):
+            try:
+                sink(rtp)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Video RTP sink failed")
+
     def _cache_gop(self, rtp, payload):
-        t = payload[0] & 0x1F
-        if t == 28:  # FU-A: conta solo lo start
+        if not payload or len(rtp) < 12:
+            return
+        ts = struct.unpack_from('!I', rtp, 4)[0]
+        nal = payload[0] & 0x1F
+        is_fua_cont = nal == 28 and (len(payload) < 2 or not (payload[1] & 0x80))
+        if nal == 28:  # FU-A: conta solo lo start
             t = payload[1] & 0x1F if len(payload) > 1 and payload[1] & 0x80 else 0
+        else:
+            t = nal
         if t in (5, 7, 8, 24):  # IDR, SPS, PPS, STAP-A (SPS+PPS): stesso timestamp = stesso AU
-            ts = struct.unpack_from('!I', rtp, 4)[0]
             if ts != self._gop_ts:
-                self._gop, self._gop_ts = [], ts
+                # Cloud UDP reordering can deliver a continuation fragment of a
+                # new IDR access unit (same RTP timestamp ``ts``) ahead of its
+                # SPS/PPS or FU-A START. Carry over any already-seen packets
+                # sharing ``ts`` (from the tail of the prior ``_gop`` or from
+                # ``_pre_gop`` before the first IDR) so ``gop_in_sequence_order()``
+                # replays a complete keyframe rather than a truncated one.
+                prior = self._gop if self._gop is not None else (
+                    self._pre_gop if self._pre_gop_ts == ts else ()
+                )
+                carried = [
+                    p for p in prior
+                    if len(p) >= 12 and struct.unpack_from('!I', p, 4)[0] == ts
+                ]
+                self._gop, self._gop_ts = carried, ts
+                self._pre_gop, self._pre_gop_ts = [], None
         if self._gop is not None:
             self._gop.append(rtp)
             if len(self._gop) > 1500:  # mai un IDR: inutile tenerlo (~30 s)
                 self._gop = None
+        elif is_fua_cont:
+            # Before the first IDR opens ``_gop``, keep a bounded slice of
+            # continuation fragments for the latest RTP timestamp in case the
+            # IDR's FU-A START arrives a few milliseconds later.
+            if ts != self._pre_gop_ts:
+                self._pre_gop, self._pre_gop_ts = [], ts
+            if len(self._pre_gop) < 64:
+                self._pre_gop.append(rtp)
 
     def gop_in_sequence_order(self) -> list[bytes]:
         """The cached GOP in RTP sequence order.
@@ -630,7 +699,34 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         """How far sequence number a is ahead of b, in -0x7FFF..0x8000."""
         return 0x8000 - ((b - a + 0x8000) & 0xFFFF)
 
-    def _reorder(self, seq, ssrc, payload, rtp=b""):
+    @staticmethod
+    def _is_fua_continuation(payload: bytes) -> bool:
+        """True when ``payload`` is a non-start FU-A fragment (NAL 28, S=0).
+
+        A continuation fragment cannot be depacketized on its own without the
+        preceding FU-A START packet.
+        """
+        return len(payload) >= 2 and (payload[0] & 0x1F) == 28 and not (payload[1] & 0x80)
+
+    def _is_missing_opening_ps(self, payload: bytes) -> bool:
+        """True when a late packet carries an in-band SPS/PPS not yet seen in this stream.
+
+        Cloud relays can deliver the opening FU-A START (seq N) before the
+        preceding SPS (N-2) and PPS (N-1). Letting those parameter sets through
+        once per stream (instead of dropping them as ``behind``) ensures
+        ``frame_grabber``, WebSocket, and HomeKit latch the real resolution from
+        the opening IDR instead of waiting ~3 s for the next keyframe.
+        """
+        t = payload[0] & 0x1F
+        if t == 7:
+            return not self._got_inband_sps
+        if t == 8:
+            return not self._got_inband_pps
+        if t == 24:  # STAP-A (typically SPS+PPS)
+            return not (self._got_inband_sps and self._got_inband_pps)
+        return False
+
+    def _reorder(self, seq, ssrc, payload, rtp=b"", _from_init=False):
         """Riordina i pacchetti UDP e li passa al depacketizer in sequenza.
 
         Fino alla 1.0.9 un pacchetto più vecchio di _next_seq (duplicato, in
@@ -644,6 +740,31 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         Lo stesso vale per un pacchetto più di FAR_AHEAD avanti al più nuovo (/av,
         HomeKit e GOP non lo vedono), finché non ne arrivano RESYNC_FAR di fila.
         """
+        now = time.monotonic()
+        if not _from_init and self._next_seq is None:
+            if self._init_buf:
+                if ssrc != self._init_buf[0][1]:
+                    self._init_buf.clear()
+                elif abs(self._ahead(seq, self._init_buf[0][0])) > self.FAR_AHEAD:
+                    if not self._is_fua_continuation(payload):
+                        self._init_buf.clear()
+                    else:
+                        return
+            if self._init_buf or self._is_fua_continuation(payload):
+                if not any(item[0] == seq for item in self._init_buf):
+                    self._init_buf.append((seq, ssrc, payload, rtp, now))
+                oldest_init = self._init_buf[0][4]
+                if (not self._is_fua_continuation(payload)
+                        or len(self._init_buf) >= self.INIT_REORDER_MAX
+                        or now - oldest_init >= self.INIT_REORDER_WAIT):
+                    buf = self._init_buf
+                    self._init_buf = []
+                    base = buf[0][0]
+                    buf.sort(key=lambda item: self._ahead(item[0], base))
+                    for b_seq, b_ssrc, b_payload, b_rtp, _ in buf:
+                        self._reorder(b_seq, b_ssrc, b_payload, b_rtp, _from_init=True)
+                return
+
         if self._next_seq is not None:
             back = (self._next_seq - seq) & 0xFFFF  # 0 = atteso, 1..0x8000 = già passato
             same = ssrc == self._ssrc
@@ -662,6 +783,16 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
             # un riavvio spostavano seq e timestamp di ~3 s verso ffmpeg e il muxer di
             # HA falliva: video bianco.
             if behind and not back_again:
+                if (back <= self.FAR_AHEAD and payload
+                        and self._is_missing_opening_ps(payload)):
+                    # Opening SPS/PPS/STAP-A arrived a few packets behind the
+                    # FU-A START that locked ``_next_seq``: latch them and
+                    # include them in the GOP/sinks so the first IDR decodes.
+                    self._deliver_rtp(rtp, payload)
+                    self._pkt_marker = bool(len(rtp) >= 12 and (rtp[1] & 0x80))
+                    self._pkt_rtp_ts = struct.unpack_from("!I", rtp, 4)[0] if len(rtp) >= 12 else None
+                    self._depacketize(payload, seq)
+                    return
                 # Duplicato o arrivato dopo che l'abbiamo dato per perso. ffmpeg (/av)
                 # aspetta fino a -max_delay (300 ms) dal suo primo pacchetto in coda:
                 # a lui serve ancora (un duplicato quasi sempre lo scarta). Più
@@ -699,6 +830,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                              self._ssrc or 0, ssrc, self._next_seq, seq)
                 if not same:
                     self._back_to, self._undone = None, False
+                    self._got_inband_sps = self._got_inband_pps = False
                 self._reorder_buf.clear()
                 self._fua_buf = bytearray()
                 self._fua_started = False
@@ -709,8 +841,9 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                     held.sort(key=lambda p: self._ahead(p[0], seq))
                     self.av_rtp.follow(held[0][0])  # /av: one continuous sequence
                     self._gop = self._gop_ts = None  # no strays in a later /av's replay
+                    self._pre_gop, self._pre_gop_ts = [], None
                     for pkt in held:
-                        self._reorder(*pkt)
+                        self._reorder(*pkt, _from_init=True)
                     if back_again:
                         self._back_to = None
                         self._undone = True
@@ -727,20 +860,15 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # arrives (no reorder delay; /av also gets the late ones, see above): a
         # duplicate of one still in the buffer was sent the first time.
         if rtp and seq not in self._reorder_buf:
-            if self.forward_av:  # ffmpeg is up and listening (/av)
-                self._forward_av(rtp)
-            self._cache_gop(rtp, payload)
-            for sink in tuple(self.rtp_sinks):
-                try:
-                    sink(rtp)
-                except Exception:  # noqa: BLE001
-                    _LOGGER.exception("Video RTP sink failed")
-        now = time.monotonic()
-        self._reorder_buf.setdefault(seq, (payload, now))
+            self._deliver_rtp(rtp, payload)
+        marker = bool(len(rtp) >= 12 and (rtp[1] & 0x80))
+        rtp_ts = struct.unpack_from("!I", rtp, 4)[0] if len(rtp) >= 12 else None
+        self._reorder_buf.setdefault(seq, (payload, now, marker, rtp_ts))
 
         while True:
             while self._next_seq in self._reorder_buf:
-                self._depacketize(self._reorder_buf.pop(self._next_seq)[0], self._next_seq)
+                pkt_payload, _, self._pkt_marker, self._pkt_rtp_ts = self._reorder_buf.pop(self._next_seq)
+                self._depacketize(pkt_payload, self._next_seq)
                 self._next_seq = (self._next_seq + 1) & 0xFFFF
             if not self._reorder_buf:
                 return
@@ -776,24 +904,33 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
 
     def _depacketize(self, payload, seq):
         """Depacketize RTP H.264 payload → send NAL units via WebSocket."""
+        marker = self._pkt_marker
+        rtp_ts = self._pkt_rtp_ts
+        self._pkt_marker = False
+        self._pkt_rtp_ts = None
         if len(payload) < 1:
             return
         nal_type = payload[0] & 0x1F
 
         if 1 <= nal_type <= 23:
             # Single NAL unit — send directly with Annex B start code
-            self._emit_nal(payload)
+            self._emit_nal(payload, frame_end=marker, rtp_ts=rtp_ts)
 
         elif nal_type == 24:  # STAP-A
-            # Aggregation: multiple NALs packed together
+            # Aggregation: multiple NALs packed together; only the last NAL
+            # ends the frame when the RTP marker bit is set.
             off = 1
+            nals = []
             while off + 2 <= len(payload):
                 nalu_size = struct.unpack_from('!H', payload, off)[0]
                 off += 2
                 if off + nalu_size > len(payload):
                     break
-                self._emit_nal(payload[off:off + nalu_size])
+                nals.append(payload[off:off + nalu_size])
                 off += nalu_size
+            last_idx = len(nals) - 1
+            for idx, nalu in enumerate(nals):
+                self._emit_nal(nalu, frame_end=(marker and idx == last_idx), rtp_ts=rtp_ts)
 
         elif nal_type == 28:  # FU-A
             # Fragmentation: one NAL split across packets
@@ -846,12 +983,12 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 if completed_type in (5, 7, 8) or self._nal_count <= 20:
                     _LOGGER.debug("FU-A END seq=%d nalType=%d totalSize=%d",
                                   seq, completed_type, len(self._fua_buf))
-                self._emit_nal(bytes(self._fua_buf))
+                self._emit_nal(bytes(self._fua_buf), frame_end=marker, rtp_ts=rtp_ts)
                 self._fua_buf = bytearray()
                 self._fua_started = False
                 self._fua_expected_seq = None
 
-    def _emit_nal(self, nal_data):
+    def _emit_nal(self, nal_data, frame_end=False, rtp_ts=None):
         """Queue a complete NAL unit for ordered sending via WebSocket.
 
         Ensures SPS→PPS→IDR ordering: if IDR arrives before SPS+PPS,
@@ -869,14 +1006,18 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
             old = (self._last_sps, self._last_pps)
             if t == 7:
                 self._last_sps = nal_data
+                self._got_inband_sps = True
             else:
                 self._last_pps = nal_data
+                self._got_inband_pps = True
             new = (self._last_sps, self._last_pps)
             if new != old and all(new):
                 self._ps_by_panel[self.panel or ""] = new
                 if self.on_sps_pps:
                     self.on_sps_pps()
         if nal_data and self.frame_sink:
+            self._nal_frame_end = frame_end
+            self._nal_rtp_ts = rtp_ts
             self.frame_sink(nal_data)
         if not nal_data or not ws_send_bytes or not self._nal_queue:
             return
@@ -1159,6 +1300,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         aip = audio.get("ip", remote_ip)
         audio_proto.remote_addr = (aip, audio["port"])
         audio_proto.pkt_count = audio_proto._srtp_fail = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1200,6 +1342,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto._tx_allowed = False
         audio_proto.tx_buf.clear()
         audio_proto.pkt_count = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1212,6 +1355,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa e direzione)
         video_proto.set_panel(_current_panel(), incoming=_is_incoming_call(early))
         video_proto.pkt_count = 0
+        video_proto.last_rx_at = None
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False
         video_proto._fua_expected_seq = None
@@ -1223,10 +1367,14 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         # before it. The SIP side asks for the first keyframe; retries a second later.
         video_proto._drop_until_idr = True
         video_proto._keyframe_at = time.monotonic()
+        video_proto._init_buf = []
         video_proto._reorder_buf = {}
         video_proto._next_seq = None
         video_proto._back_to, video_proto._undone = None, False
+        video_proto._got_inband_sps = False
+        video_proto._got_inband_pps = False
         video_proto._gop = video_proto._gop_ts = None
+        video_proto._pre_gop, video_proto._pre_gop_ts = [], None
         video_proto._srtp_fail = 0
         video_proto._srtp_ok = 0
         video_proto._nal_count = 0
@@ -1265,6 +1413,34 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
     if _tx_task:
         _tx_task.cancel()
     _tx_task = asyncio.create_task(_tx_loop())
+    _notify_tx_ready()
+
+
+_tx_ready_callbacks: list = []
+
+
+def audio_tx_ready() -> bool:
+    """True when an outbound audio RTP destination is negotiated and TX is enabled."""
+    ap = audio_proto
+    return bool(ap is not None and ap.remote_addr and ap.tx_enabled)
+
+
+def register_tx_ready_callback(cb):
+    """Register a callback fired whenever outbound audio TX becomes ready
+    (setup_media with TX enabled or enable_tx after answering early media)."""
+    if cb not in _tx_ready_callbacks:
+        _tx_ready_callbacks.append(cb)
+    return lambda: _tx_ready_callbacks.remove(cb) if cb in _tx_ready_callbacks else None
+
+
+def _notify_tx_ready() -> None:
+    if not audio_tx_ready():
+        return
+    for cb in list(_tx_ready_callbacks):
+        try:
+            cb()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Audio TX ready callback error")
 
 
 def claim_voice() -> None:
@@ -1277,7 +1453,19 @@ def _forget_video(vp) -> None:
     in place, the next call's viewer got the previous call's picture."""
     vp.pkt_count = 0
     vp._gop = vp._gop_ts = None
+    vp._pre_gop, vp._pre_gop_ts = [], None
+    vp._init_buf = []
     vp._gop_msgs, vp._gop_hdr = [], []
+
+
+def last_rx_age() -> float | None:
+    """Seconds since the last audio or video RTP packet arrived in the current
+    call, or None if no RTP has arrived yet."""
+    times = [
+        t for proto in (audio_proto, video_proto)
+        if proto is not None and (t := getattr(proto, "last_rx_at", None)) is not None
+    ]
+    return max(0.0, time.monotonic() - max(times)) if times else None
 
 
 def enable_tx():
@@ -1293,6 +1481,7 @@ def enable_tx():
         # 320x240 SPS never overwrites '<panel>:ring' and turns the next ring's
         # opening 720x576 IDR snapshot into a corrupt gray blob.
         video_proto.panel = panel[:-5]
+    _notify_tx_ready()
 
 
 async def stop_media():
@@ -1317,6 +1506,7 @@ async def stop_media():
         audio_proto.tx_buf.clear()
         audio_proto.remote_addr = None
         audio_proto.pkt_count = 0
+        audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
         audio_proto._a_buf.clear()
         audio_proto._a_late = 0
@@ -1330,6 +1520,7 @@ async def stop_media():
     if video_proto:
         video_proto.remote_addr = None
         video_proto.pkt_count = 0
+        video_proto.last_rx_at = None
         video_proto.srtp_rx = None
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False

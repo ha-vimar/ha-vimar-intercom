@@ -295,6 +295,8 @@ def test_on_local_udp_an_unanswered_door_command_is_a_timeout(hub, monkeypatch):
         return True
 
     monkeypatch.setattr(R, "USE_LOCAL_UDP", True)
+    monkeypatch.setattr(sip, "reconnecting", lambda: True)
+    monkeypatch.setattr(sip, "reconnect", lambda: pytest.fail("UDP retry must use its own REGISTER"))
     monkeypatch.setattr(sip, "send_message", send_message)
     monkeypatch.setattr(sip, "do_register", do_register)
     assert asyncio.run(hub.async_door(target="55001")) == (False, hub_mod.DOOR_TIMEOUT, None)

@@ -73,6 +73,9 @@ def _hook(monkeypatch, tl: _Timeline):
             tl.fwd.append((loop.time(), int.from_bytes(data[2:4], "big")))
             return real.sendto(data, addr)
 
+        def close(self):
+            pass
+
     vp.ffmpeg_av_sock = Sock()
 
 

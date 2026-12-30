@@ -577,9 +577,10 @@ def test_cloud_srtp_squillo_risposta_chiude_la_targa(monkeypatch, tmp_path):
             rig.peer.request("BYE", "ring-srtp", 2, "pnl", to_tag=my_tag)
             r = await rig.peer.wait_for(lambda m: m.code and m.cid == "ring-srtp" and "BYE" in m.h("cseq"), start=n)
             assert r.code == 200
-            await wait_until(lambda: rig.hub.status == "idle")
-            assert rig.events("call_ended") and media.audio_proto.remote_addr is None
-            assert media.video_proto.remote_addr is None and rig.hub._keyframe_task is None
+            # The status is idle before the media stops, call_ended comes after it.
+            await wait_until(lambda: rig.events("call_ended") and rig.hub._keyframe_task is None)
+            assert rig.hub.status == "idle" and media.audio_proto.remote_addr is None
+            assert media.video_proto.remote_addr is None
             await asyncio.sleep(0.3)
             st = rig.hub.stats
             assert rings_log(str(tmp_path))[0]["outcome"] == "answered"

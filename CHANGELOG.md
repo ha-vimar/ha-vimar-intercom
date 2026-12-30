@@ -17,6 +17,8 @@ Italian and are kept as they were written.
 
 ### Bug fixes
 
+- Echo Record-Route in incoming 183/200 OK so cloud panels can route ACK and BYE, and recover zombie calls on dead RTP ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Buffer reordered opening H.264 FU-A fragments and flush frame-0 ring snapshots immediately ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
 - Improve HomeKit cloud startup latency, 15 fps frame rate, Talk responsiveness, and A/V sync ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
 - Keep a single SPS across incoming-ring resolution switches and prewarm the 132 kbit/s cellular tier alongside 300 kbit/s ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
 - Recover silent cloud calls, detect dead cloud TLS links faster, and avoid retrying a door command after uncertain delivery ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))

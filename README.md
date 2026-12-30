@@ -22,6 +22,7 @@ your network or through the Vimar cloud. No RTSP, and no Vimar account needed.
 | Tab 7S 2F+ WiFi | 40507 | 2F | local UDP | Development plant: everything below |
 | Tab 5S Up 2 Wire WiFi | 40515 | 2FV2 | cloud TLS | Working (ring, video, audio, door). On some plants the cloud does not deliver the status commands ([#14](https://github.com/ha-vimar/ha-vimar-intercom/issues/14)) |
 | Tab 7S Up | 40517 | 2FV2 | cloud TLS | Working, HomeKit included |
+| Gateway, no Wi-Fi Tab | 01415 | 2F | cloud TLS | Reported working by one user with the manual setup. It has no pairing QR code, so the SIP parameters are not easy to get ([#261](https://github.com/ha-vimar/ha-vimar-intercom/issues/261)) |
 
 Other Vimar 2F / 2FV2 / IP Tabs should work too: the setup comes from the pairing QR code the Tab
 shows for the VIEW app. Wi-Fi kits that use the **View Door** app (e.g. K40955) are not supported: as

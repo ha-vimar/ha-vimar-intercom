@@ -211,6 +211,29 @@ def test_the_homekit_page_shows_nothing_once_paired(of, monkeypatch):
     assert text == ""
 
 
+def test_the_homekit_page_speaks_italian_on_an_italian_instance(of, monkeypatch):
+    data = {of.HOMEKIT_DATA: {"pairing": {"e1": {"pin": "123-45-678"}}}}
+    text, signed = _homekit_form(of, monkeypatch, data, language="it")
+    assert "Aggiungi accessorio" in text and "123-45-678" in text
+    assert "![QR]" not in text and signed == []  # senza svg/token niente QR
+
+
+def test_the_homekit_page_survives_a_broken_pairing_store(of):
+    """hass.data[HOMEKIT_DATA] non e' un dict: la pagina non deve esplodere."""
+    assert of._homekit_pairing_text(_Hass({of.HOMEKIT_DATA: None}), "e1") == ""
+
+
+def test_the_homekit_page_keeps_the_code_when_the_qr_cannot_be_signed(of, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("no http")
+
+    monkeypatch.setitem(sys.modules, "homeassistant.components.http.auth",
+                        types.SimpleNamespace(async_sign_path=boom))
+    data = {of.HOMEKIT_DATA: {"pairing": {"e1": {"pin": "123-45-678", "token": "t", "svg": b"x"}}}}
+    text = of._homekit_pairing_text(_Hass(data), "e1")
+    assert "123-45-678" in text and "![QR]" not in text
+
+
 def test_every_language_has_the_pairing_placeholder():
     import json
     from pathlib import Path

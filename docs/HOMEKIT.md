@@ -127,7 +127,8 @@ the bridge rescales the timestamps.
 Phone to street. The phone's voice arrives on the same socket (symmetric RTP). The bridge decrypts it
 with the key the phone provided, restamps it at 48 kHz and hands it to a second ffmpeg that decodes it
 to 8 kHz PCM. The PCM goes to the panel through `media.send_audio`, the same path as the intercom
-card's microphone, paced at one 20 ms frame per tick, with the TX queue cap scaled for the negotiated
+card's microphone, paced at one 20 ms frame per tick (two people pressing Talk together have a queue
+each, and the pacer mixes them), with the TX queue cap scaled for the negotiated
 packet time (80 ms for 20 ms LAN views, 140 ms for 60 ms Home Hub remote views so 60 ms bursts do not
 clip opening syllables). This second ffmpeg starts with the first voice packet and stays warm across
 long pauses between Talk presses via a 20 ms Opus silence keepalive every 5 s (ffmpeg's RTP input
@@ -146,7 +147,10 @@ and re-encodes it with a keyframe every second, honouring the tightest resolutio
 incoming rings. Mid-stream HomeKit `reconfigure_stream` calls and RTCP `TMMBR` bandwidth requests
 replace the shared encoder seamlessly (waiting for the replacement's first keyframe and replaying its
 SPS+PPS+IDR so live views switch with zero blackout, rate-limited against bursts). One encoder per
-call, shared by all views, started at the ring when early media is available. `media_handler`'s video
+call, shared by all views, started at the ring when early media is available. The ring also starts a
+spare one at 132 kbit/s for a phone away from home. If nobody opens the ring within 10 s the spare
+stops, and starts again when a phone asks for a session, about 0.5 s before the stream itself on 4G/5G:
+a late answer finds it running. `media_handler`'s video
 protocol is one per hub and serves every call, so the end of a call (or a new ring) is what retires
 the encoder: the next visitor never gets the previous one's picture, and no encoder starts once the
 call has no video.
@@ -199,6 +203,13 @@ number to compare with the VIEW app.
   within a millisecond (RTCP BYE, streaming available again), but HomeKit gives an accessory no way to
   close the Home app's viewer. Home Assistant's cameras behave the same. A view still opening when
   the call or the ring ends is closed too, and the shared encoder of that call is stopped.
+- A visitor who presses the bell twice makes a 40517 hang up and ring again (1.6 s later, measured
+  live). A view open on a ring less than 20 s old therefore waits 3 s before it closes: last picture,
+  silence, Talk off, nothing of any call reaching it. A second ring from the same panel takes the view
+  over on the same HomeKit session, with the new call's video, sound and Talk, and is answered on open
+  or on Talk as set in the options. Another panel, another call or the end of the 3 s closes the view
+  before any of the new media is attached. A call we hang up, decline, or that another device answers
+  closes it at once, as before.
 - Away from home, the home hub decides the packet time. A hub asks for 60 ms audio packets, and a
   60 ms Opus packet does not fit in Home Assistant's default 188-byte RTP packet, so the integration
   uses 1316.

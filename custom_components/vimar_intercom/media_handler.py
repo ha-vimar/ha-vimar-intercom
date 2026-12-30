@@ -14,6 +14,7 @@ import sys
 import time
 
 from . import av_stream, frame_grabber, rtcp
+from . import perf_trace as trace
 from . import runtime as R
 from .const import RTP_AUDIO_PORT, RTP_VIDEO_PORT
 from .srtp import SRTPContext
@@ -165,6 +166,11 @@ def rms(pcm: bytes) -> float:
 # Le porte dell'ffmpeg di /av si leggono da av_stream (non da const) a ogni
 # pacchetto: il banco di prova (tests/harness/rig.py) le sostituisce lì.
 
+# The call the media belongs to, for the trace: what is still on its way when the
+# next view opens is not the next call's.
+_trace_ref = trace.NO_CALL
+
+
 def _replay_dropped(proto, kind: str) -> None:
     """An authentic packet the SRTP context refused as a replay: debug on the call's first one."""
     if proto.srtp_rx.replayed == 1:
@@ -199,6 +205,9 @@ def _from_the_call(proto, addr) -> bool:
     return False
 
 
+_NOBODY = object()  # no one has spoken yet: the talk queue is free
+
+
 class RTPAudioProtocol(asyncio.DatagramProtocol):
     """Audio: receive (S)RTP PCMU → [decrypt] → decode → buffer. Send as (S)RTP.
 
@@ -230,7 +239,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         self.srtp_rx: SRTPContext | None = None
         self.srtp_tx: SRTPContext | None = None
         # Voce in uscita: μ-law in attesa del pacer (_tx_loop, 160 B ogni 20 ms).
+        # One speaker at a time in tx_buf; whoever speaks over them waits in
+        # tx_over, one queue each, and the pacer mixes them (see send_audio).
         self.tx_buf = bytearray()
+        self.tx_owner: object = _NOBODY
+        self.tx_over: dict[object, bytearray] = {}
         self.tx_enabled = False   # False durante l'anteprima dello squillo
         self.tx_count = 0
         # Forward decrypted RTP to the AV ffmpeg, only while it's running.
@@ -280,6 +293,8 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         if bounds is None:
             return
         hlen, end = bounds
+        if trace.ON:
+            trace.rtp("rtp", "panel_audio", rtp, 8000, _trace_ref)
         # Forward decrypted RTP to AV ffmpeg port (only while ffmpeg is up)
         if self.forward_av:
             try:
@@ -334,6 +349,8 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
             if len(self._a_buf) <= self.REORDER_MAX:
                 return  # the missing one may still come
             gap = min((s - self._a_next) & 0xFFFF for s in self._a_buf)
+            if trace.ON:
+                trace.count("rtp", "audio_lost", gap, _trace_ref)
             for _ in range(min(gap, self.CONCEAL_MAX)):
                 self._emit(self._conceal())
             self._a_next = (self._a_next + gap) & 0xFFFF
@@ -345,6 +362,8 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
 
     def _emit(self, pcm: bytes) -> None:
         self._a_last = pcm
+        if trace.ON:
+            trace.level("rtp", "panel_sound", pcm, _trace_ref)
         for tap in tuple(pcm_taps):
             try:
                 tap(pcm)
@@ -602,6 +621,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         if bounds is None:
             return
         hlen, end = bounds
+        if trace.ON:
+            trace.rtp("rtp", "panel_video", rtp, 90000, _trace_ref, video=True)
         seq = struct.unpack_from('!H', rtp, 2)[0]
         self._reorder(seq, struct.unpack_from('!I', rtp, 8)[0], rtp[hlen:end], rtp)
 
@@ -759,6 +780,9 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                         or now - oldest_init >= self.INIT_REORDER_WAIT):
                     buf = self._init_buf
                     self._init_buf = []
+                    if trace.ON:
+                        trace.event("rtp", "opening_reorder", _trace_ref, packets=len(buf),
+                                    held_ms=(now - oldest_init) * 1000)
                     base = buf[0][0]
                     buf.sort(key=lambda item: self._ahead(item[0], base))
                     for b_seq, b_ssrc, b_payload, b_rtp, _ in buf:
@@ -883,6 +907,23 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                                  key=lambda s: (s - self._next_seq) & 0xFFFF)
             self._lost(f"seq {lost} persa")
 
+    # Since when the picture has been damaged, for the trace.
+    _trace_damaged_at: float | None = None
+
+    @trace.safe
+    def _trace_nal(self, t: int, nal: bytes) -> None:
+        """What the stream needs before a picture, and when a damaged one is whole again."""
+        if t == 5:
+            trace.once("rtp", "first_idr", _trace_ref, bytes=len(nal))
+            if self._trace_damaged_at is not None:
+                ms = trace.ms_since(self._trace_damaged_at)
+                self._trace_damaged_at = None
+                trace.sample("rtp", "video_repair_ms", ms, _trace_ref)
+        elif t == 8:
+            trace.once("rtp", "first_pps", _trace_ref)
+        elif not self._got_inband_sps or nal != self._last_sps:
+            trace.event("rtp", "sps", _trace_ref, **trace.video_size(nal))
+
     def _lost(self, why):
         """Un pacchetto video perso (via cloud capita). Dal campo: un solo pacchetto
         perso dentro un FU-A («seq gap ... gap=1, continuing») dava un NAL col buco e
@@ -891,6 +932,9 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         if self._drop_until_idr:  # already waiting for the IDR: the hole is the same one
             return self._ask_keyframe()
         _LOGGER.debug("Video RTP: %s: via i P fino al prossimo IDR", why)
+        if trace.ON:
+            self._trace_damaged_at = time.monotonic()
+            trace.event("rtp", "video_damaged", _trace_ref)
         self._drop_until_idr = True
         self._ask_keyframe()
 
@@ -995,6 +1039,8 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         buffer it and emit after both parameter sets are received.
         """
         t = nal_data[0] & 0x1F if nal_data else 0
+        if trace.ON and t in (5, 7, 8):
+            self._trace_nal(t, nal_data)
         if t == 5:
             self._drop_until_idr = False
         elif t == 1 and self._drop_until_idr:
@@ -1280,8 +1326,11 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
     silence_limit: secondi di silenzio PCMU dopo cui il pacer smette di mandarlo
     (vista in uscita "Vedi esterno", 0 = mai silenzio); None = senza limite, come
     in ogni chiamata risposta (la targa chiude se non riceve RTP)."""
-    global _stun_task, _audio_task, _tx_task, _silence_limit
+    global _stun_task, _audio_task, _tx_task, _silence_limit, _trace_ref
     _silence_limit = silence_limit
+    if trace.ON:
+        _trace_ref = trace.current()
+        trace.event("rtp", "setup_media", early=early)
     audio = remote_sdp.get("audio", {})
     video = remote_sdp.get("video", {})
     remote_ip = remote_sdp.get("conn", "")
@@ -1321,7 +1370,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         if fmts is not None and "0" not in fmts:
             _LOGGER.warning("La targa non ha accettato PCMU (m=audio %s): la voce non passerà",
                             " ".join(fmts))
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.tx_count = 0
         # La targa dice sendonly/inactive: non vuole ricevere la nostra voce.
         # Kept separately from `early` so enable_tx() on answer preserves it.
@@ -1340,7 +1389,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto.remote_addr = None
         audio_proto.tx_enabled = False
         audio_proto._tx_allowed = False
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.pkt_count = 0
         audio_proto.last_rx_at = None
         audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
@@ -1367,6 +1416,7 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         # before it. The SIP side asks for the first keyframe; retries a second later.
         video_proto._drop_until_idr = True
         video_proto._keyframe_at = time.monotonic()
+        video_proto._trace_damaged_at = None
         video_proto._init_buf = []
         video_proto._reorder_buf = {}
         video_proto._next_seq = None
@@ -1413,6 +1463,8 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
     if _tx_task:
         _tx_task.cancel()
     _tx_task = asyncio.create_task(_tx_loop())
+    if trace.ON:
+        trace.event("rtp", "media_ready", _trace_ref)
     _notify_tx_ready()
 
 
@@ -1472,6 +1524,8 @@ def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
         audio_proto.tx_enabled = bool(getattr(audio_proto, "_tx_allowed", True))
+        if trace.ON:
+            trace.event("rtp", "enable_tx", _trace_ref, enabled=audio_proto.tx_enabled)
     panel = getattr(video_proto, "panel", None)
     if isinstance(panel, str) and panel.endswith(":ring"):
         # Answering a ring (200 OK) makes panels like the 40517 honour b=AS:256
@@ -1496,6 +1550,13 @@ async def stop_media():
     if _tx_task:
         _tx_task.cancel()
         _tx_task = None
+    if trace.ON and any(p and p.remote_addr for p in (audio_proto, video_proto)):
+        if video_proto and video_proto._trace_damaged_at is not None:
+            trace.sample("rtp", "video_repair_ms", trace.ms_since(video_proto._trace_damaged_at), _trace_ref)
+            video_proto._trace_damaged_at = None
+        trace.event("rtp", "stop_media", _trace_ref)
+        trace.echo(_trace_ref, "rtp", "voice_sent", "panel_sound")
+        trace.end(_trace_ref, "rtp")
     if audio_proto and audio_proto.remote_addr:
         _LOGGER.info("Media chiuso: audio rx=%d tx=%d, video rx=%d (srtp fail %d)",
                      audio_proto.pkt_count, audio_proto.tx_count,
@@ -1503,7 +1564,7 @@ async def stop_media():
                      video_proto._srtp_fail if video_proto else 0)
     if audio_proto:
         audio_proto.tx_enabled = False
-        audio_proto.tx_buf.clear()
+        _drop_voice(audio_proto)
         audio_proto.remote_addr = None
         audio_proto.pkt_count = 0
         audio_proto.last_rx_at = None
@@ -1582,17 +1643,74 @@ def tx_cap_for(packet_time_ms: int) -> int:
     return max(_TX_MAX, ptime_bytes * 2 + 160)
 
 
-def send_audio(pcm_data: bytes, *, max_bytes: int | None = None):
+def _voice_queue(ap, source: object) -> bytearray:
+    """The queue `source` speaks into.
+
+    tx_buf belongs to whoever has voice waiting in it. A second speaker gets a
+    queue of their own until it runs empty. Both used to share tx_buf: two
+    people pressing Talk together filled it at twice the speed it drains, and
+    half of what they said was dropped.
+    """
+    if ap.tx_over:
+        own = ap.tx_over.get(source)
+        if own is not None:
+            return own
+    if ap.tx_owner is source or not ap.tx_buf or ap.tx_owner is _NOBODY:
+        ap.tx_owner = source
+        return ap.tx_buf
+    return ap.tx_over.setdefault(source, bytearray())
+
+
+def voice_queued(ap, source: object = None) -> int:
+    """Bytes of μ-law `source` has waiting, whoever else is speaking."""
+    if ap.tx_over and source in ap.tx_over:
+        return len(ap.tx_over[source])
+    return len(ap.tx_buf) if ap.tx_owner is source or ap.tx_owner is _NOBODY else 0
+
+
+def _drop_voice(ap) -> None:
+    """Forget everything waiting: another call, or none."""
+    ap.tx_buf.clear()
+    ap.tx_over.clear()
+    ap.tx_owner = _NOBODY
+
+
+def _mix_voices(ap, frame: bytes | None) -> bytes | None:
+    """The next 20 ms of whoever speaks over `frame`, added to it."""
+    frames = [frame] if frame else []
+    for source, buf in list(ap.tx_over.items()):
+        if len(buf) >= 160:
+            frames.append(bytes(buf[:160]))
+            del buf[:160]
+        if not buf:
+            del ap.tx_over[source]
+    if len(frames) < 2:
+        return frames[0] if frames else None
+    voices = []
+    for data in frames:
+        voice = array.array("h")
+        voice.frombytes(ulaw_decode(data))
+        voices.append(voice)
+    mixed = array.array("h", (max(-32768, min(32767, sum(s))) for s in zip(*voices, strict=True)))
+    return ulaw_encode(mixed.tobytes())
+
+
+def send_audio(pcm_data: bytes, *, max_bytes: int | None = None, source: object = None):
     """PCM16LE 8 kHz (microfono della card, HomeKit Talk, messaggio di assenza)
     → coda del pacer.
 
     Fino alla 1.0.9 ogni blocco del browser diventava un pacchetto: 341-371
-    campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo."""
+    campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo.
+
+    `source` tells speakers apart (each HomeKit view passes itself): voices
+    that overlap are mixed instead of competing for the same 80 ms."""
     if audio_proto and audio_proto.remote_addr:
         _note_tx_level(pcm_data)
-        buf = audio_proto.tx_buf
+        buf = _voice_queue(audio_proto, source)
         buf += ulaw_encode(pcm_data)
         cap = max(_TX_MAX, max_bytes or 0)
+        if trace.ON and len(buf) > cap:
+            trace.count("rtp", "voice_dropped_ms", (len(buf) - cap) // 8, _trace_ref)
         del buf[:max(0, len(buf) - cap)]
 
 
@@ -1632,6 +1750,8 @@ async def _tx_loop():
         while True:
             nxt += 0.02
             await asyncio.sleep(max(0.0, nxt - loop.time()))
+            if trace.ON:
+                trace.sample("rtp", "loop_lag_ms", (loop.time() - nxt) * 1000, _trace_ref)
             if nxt < loop.time() - 0.2:
                 nxt = loop.time()  # event loop rimasto fermo: niente raffica di recupero
             ap = audio_proto
@@ -1639,9 +1759,21 @@ async def _tx_loop():
                 continue
             if t_view is None:
                 t_view = loop.time()
+            if trace.ON:
+                queued = (max(len(ap.tx_buf), *(len(b) for b in ap.tx_over.values()))
+                          if ap.tx_over else len(ap.tx_buf))
+                trace.pacer("rtp", "voice_pacer", queued, _trace_ref)
             if len(ap.tx_buf) >= 160:
                 frame = bytes(ap.tx_buf[:160])
                 del ap.tx_buf[:160]
+            else:
+                frame = None
+            if ap.tx_over:
+                frame = _mix_voices(ap, frame)
+            if frame is not None:
+                if trace.ON:
+                    trace.once("rtp", "first_voice_to_panel", _trace_ref)
+                    trace.level("rtp", "voice_sent", ulaw_decode(frame), _trace_ref)
             else:
                 if _silence_limit is not None and loop.time() - t_view >= _silence_limit:
                     continue  # solo la vista: 0 = mai silenzio; poi si chiude da sola, come prima

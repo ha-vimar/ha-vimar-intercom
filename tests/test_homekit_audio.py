@@ -558,6 +558,22 @@ class TestFirstVoice:
             b._note_voice(self.frame(200))
         assert fired == []
 
+    def test_talk_can_answer_the_same_visitors_second_ring(self):
+        """The view moves on to it. Talk had already fired on the first."""
+        fired = []
+        b = self.bridge(fired)
+        b._pre_answer_buf = audio.deque([b"old"])
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True]
+        b.new_ring()
+        assert not b._pre_answer_buf, "nothing said to the first call reaches the second"
+        b._note_voice(self.frame(5000))
+        assert fired == [True], "one loud frame is still not speech"
+        for _ in range(20):
+            b._note_voice(self.frame(5000))
+        assert fired == [True, True]
+
     def test_a_short_blip_followed_by_a_pause_does_not_answer(self):
         fired = []
         b = self.bridge(fired)
@@ -1487,7 +1503,8 @@ class TestAudioBridgeHardening:
         - Quiet inter-word frames shrink backlog silently; continuous loud speech
           past the drain window reduces cap gradually instead of abruptly.
         - Stale call generation (talk_mode='discard') clears and drops PCM."""
-        ap = types.SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray())
+        ap = types.SimpleNamespace(remote_addr=None, tx_enabled=False, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
         monkeypatch.setattr(audio.media, "audio_proto", ap)
         mode = ["hold"]
         voices: list[bool] = []
@@ -1618,7 +1635,8 @@ class TestStandingTalkBacklog:
         Returns (backlog in ms ahead of each packet, loud frames in, loud out)."""
         clock = {"t": 1000.0}
         monkeypatch.setattr(audio.time, "monotonic", lambda: clock["t"])
-        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_enabled=True, tx_buf=bytearray())
+        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_enabled=True, tx_buf=bytearray(),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
         monkeypatch.setattr(audio.media, "audio_proto", ap)
         cap = audio.media.tx_cap_for(ptime)
         bridge = audio.AudioBridge.__new__(audio.AudioBridge)
@@ -1671,7 +1689,8 @@ class TestStandingTalkBacklog:
         """Under TALK_BACKLOG_S it is jitter: the clock restarts."""
         clock = {"t": 50.0}
         monkeypatch.setattr(audio.time, "monotonic", lambda: clock["t"])
-        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_buf=bytearray(480))
+        ap = types.SimpleNamespace(remote_addr=("192.0.2.1", 4000), tx_buf=bytearray(480),
+                                tx_over={}, tx_owner=audio.media._NOBODY)
         monkeypatch.setattr(audio.media, "audio_proto", ap)
         bridge = audio.AudioBridge.__new__(audio.AudioBridge)
         bridge._on_pcm = audio.media.send_audio
@@ -1694,7 +1713,8 @@ class TestStandingTalkBacklog:
         bridge = audio.AudioBridge.__new__(audio.AudioBridge)
         bridge.stats = {"pcm_frames": 0}
         bridge._on_pcm = got.append
-        monkeypatch.setattr(audio.media, "audio_proto", types.SimpleNamespace(tx_buf=bytearray(640)))
+        monkeypatch.setattr(audio.media, "audio_proto", types.SimpleNamespace(tx_buf=bytearray(640),
+                                tx_over={}, tx_owner=audio.media._NOBODY))
         bridge._backlog_since, bridge._backlog_draining = 0.0, True
         bridge._forward_live_pcm(self.QUIET)
         monkeypatch.setattr(audio.media, "audio_proto", None)

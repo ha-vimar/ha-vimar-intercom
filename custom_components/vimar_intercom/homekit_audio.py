@@ -19,6 +19,7 @@ import time
 from collections import deque
 
 from . import media_handler as media
+from . import perf_trace as trace
 from .const import DECODER_CONCEALMENT
 from .srtp import SRTCPContext, SRTPContext
 
@@ -246,6 +247,9 @@ class AudioBridge:
       outdoor station through ``on_pcm`` (that is, ``media.send_audio``).
     """
 
+    trace_ref = trace.NO_CALL    # the view, for the trace
+    _trace_rtcp: SRTCPContext | None = None
+
     # Since when the Talk queue has stood above one packet, and whether it is
     # being drained (see _drain_standing_backlog).
     _backlog_since: float | None = None
@@ -281,6 +285,8 @@ class AudioBridge:
         self._tx = SRTPContext(srtp_key_b64)
         self._rx = SRTPContext(srtp_key_b64)
         self._tx_rtcp = SRTCPContext(srtp_key_b64)
+        if trace.ON:
+            self._trace_rtcp = SRTCPContext(srtp_key_b64)
         # ffmpeg picks the SSRC (-ssrc). We learn it from the first packet.
         self._ssrc: int | None = None
         self._phone_tr: asyncio.DatagramTransport | None = None
@@ -408,6 +414,9 @@ class AudioBridge:
     async def _launch_talk_decoder(self) -> bool:
         """Start the voice decoder. True once it listens."""
         loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        if trace.ON:
+            trace.event("talk", "decoder_spawn", self.trace_ref, prewarm=self._talk_want_prewarm)
         if self._talk_sdp:
             await loop.run_in_executor(None, _unlink, self._talk_sdp)
             self._talk_sdp = ""
@@ -464,6 +473,8 @@ class AudioBridge:
             await stop_ffmpeg(proc, fast=True)
             return False
         self._talk_ready = True
+        if trace.ON:
+            trace.event("talk", "decoder_ready", self.trace_ref, ms=trace.ms_since(started))
         while self._talk_pending and self._talk_tr:
             try:
                 self._talk_tr.sendto(self._talk_pending.popleft(),
@@ -600,6 +611,14 @@ class AudioBridge:
         self.on_first_audio = None
         self.clear_pre_answer()
 
+    def new_ring(self) -> None:
+        """The same visitor rang again and the view moves to that ring: Talk
+        can answer it as it could the first one."""
+        self._voice_fired = False
+        self._loud_ms = self._quiet_ms = 0
+        self._last_voice_at = None
+        self.clear_pre_answer()
+
     def clear_pre_answer(self) -> None:
         """Discard any buffered pre-answer Talk speech (on close, gen change,
         or failed answer) and restore the normal TX cap."""
@@ -654,7 +673,8 @@ class AudioBridge:
         Frames of speech are never dropped here.
         """
         ap = media.audio_proto
-        if ap is None or not self._uses_media_send_audio() or len(ap.tx_buf) <= self._packet_ulaw():
+        if (ap is None or not self._uses_media_send_audio()
+                or media.voice_queued(ap, self) <= self._packet_ulaw()):
             self._backlog_since = None
             self._backlog_draining = False
             return False
@@ -666,14 +686,9 @@ class AudioBridge:
         return self._backlog_draining and media.rms(frame) < HOMEKIT_VOICE_RMS
 
     def _emit_pcm_frame(self, frame: bytes, *, max_bytes: int | None = None) -> None:
-        if max_bytes is not None:
-            if self._on_pcm is media.send_audio:
-                media.send_audio(frame, max_bytes=max_bytes)
-            elif isinstance(self._on_pcm, functools.partial) and self._on_pcm.func is media.send_audio:
-                cap = max(max_bytes, int(self._on_pcm.keywords.get("max_bytes") or 0))
-                media.send_audio(frame, max_bytes=cap)
-            else:
-                self._on_pcm(frame)
+        if self._uses_media_send_audio():
+            # source: two views speaking at once are mixed, not queued together.
+            media.send_audio(frame, max_bytes=max(max_bytes or 0, self._normal_tx_cap()), source=self)
         else:
             self._on_pcm(frame)
         self.stats["pcm_frames"] += 1
@@ -698,11 +713,13 @@ class AudioBridge:
             return 0
         frames = list(buf_q)
         buf_q.clear()
+        if trace.ON:
+            trace.event("talk", "held_voice_sent", self.trace_ref, ms=len(frames) * PCM_FRAME_MS)
         normal_cap = self._normal_tx_cap()
         for frame in frames:
             self._emit_pcm_frame(frame, max_bytes=PRE_ANSWER_TX_MAX)
         ap = media.audio_proto
-        queued = len(ap.tx_buf) if ap is not None else len(frames) * 160
+        queued = media.voice_queued(ap, self) if ap is not None else len(frames) * 160
         # Even when 120 ms fits the Home Hub's 140 ms cap, the next
         # 60 ms burst can arrive before the first pacer tick.
         self._pre_answer_cap = min(PRE_ANSWER_TX_MAX, max(normal_cap, queued))
@@ -720,6 +737,8 @@ class AudioBridge:
         if cap <= 0:
             if not self._drain_standing_backlog(frame):
                 self._emit_pcm_frame(frame)
+            elif trace.ON:
+                trace.count("talk", "pauses_skipped", 1, self.trace_ref)
             return
         normal_cap = self._normal_tx_cap()
         ap = media.audio_proto
@@ -729,7 +748,7 @@ class AudioBridge:
             self._pre_answer_drain_until = 0.0
             self._emit_pcm_frame(frame)
             return
-        queued = len(ap.tx_buf)
+        queued = media.voice_queued(ap, self)
         # Restore the normal cap only when POST-ENQUEUE occupancy for the
         # entire current decoded burst fits within normal_cap, so neither a
         # 20 ms LAN frame at 640 B nor a 60 ms HomeHub burst at 960 B clips.
@@ -776,6 +795,9 @@ class AudioBridge:
         except OSError as err:
             _LOGGER.debug("HomeKit: audio RTP send failed: %s", err)
             return
+        if trace.ON:
+            trace.rtp("audio", "to_phone", data, OPUS_RTP_CLOCK, self.trace_ref)
+            trace.path("audio", "encode", struct.unpack_from("!I", data, 4)[0], self.trace_ref, out=True)
         self._last_rtp_ts = struct.unpack_from("!I", packet, 4)[0]
         self._last_rtp_mono = time.monotonic()
         self._tx_octets += _rtp_payload_len(packet)
@@ -829,8 +851,24 @@ class AudioBridge:
         except asyncio.CancelledError:
             pass
 
+    @trace.safe
+    def _trace_report(self, data: bytes) -> None:
+        """How the street's sound reaches the phone, from its RTCP."""
+        plain = self._trace_rtcp.unprotect(data) if self._trace_rtcp else None
+        off = 0
+        while plain and off + 8 <= len(plain):
+            size = (struct.unpack_from("!H", plain, off + 2)[0] + 1) * 4
+            first = {200: 28, 201: 8}.get(plain[off + 1])
+            block = plain[off + first:off + first + 24] if first else b""
+            if (plain[off] & 0x1F and len(block) == 24
+                    and struct.unpack_from("!I", block)[0] == self._ssrc):
+                trace.phone_report("audio", block, self._rate, self.trace_ref)
+            off += size
+
     def _from_phone(self, data: bytes, addr) -> None:
         """Phone → street: the answering person's voice."""
+        if trace.ON and addr[0] == self._phone_addr[0] and len(data) >= 12 and is_rtcp(data):
+            self._trace_report(data)
         if getattr(self, "_stopping", False) or addr[0] != self._phone_addr[0] or len(data) < 12 or is_rtcp(data):
             return
         replayed = self._rx.replayed
@@ -846,6 +884,8 @@ class AudioBridge:
             return
         if self.stats["from_phone"] == 0:
             _LOGGER.info("HomeKit: audio arriving from the phone (%dB)", len(data))
+        if trace.ON:
+            trace.rtp("talk", "from_phone", plain, self._rate, self.trace_ref, pause_s=1.0)
         self._talk_prewarmed = False
         self.stats["from_phone"] += 1
         self._deliver_voice(self._prepare_talk_packet(plain))
@@ -878,6 +918,8 @@ class AudioBridge:
                 self._loud_ms = 0
         if self._loud_ms >= HOMEKIT_VOICE_ANSWER_MS:
             self._voice_fired = True
+            if trace.ON:
+                trace.event("talk", "voice_heard", self.trace_ref)
             _LOGGER.info("HomeKit: voice from the phone (%d ms above the threshold)",
                          self._loud_ms)
             try:
@@ -905,6 +947,11 @@ class AudioBridge:
                         # Ignore silence decoded from prewarm keepalives before
                         # the user presses Talk so media.tx_buf stays empty.
                         continue
+                    if trace.ON:
+                        # From the phone's latest packet to its sound: the decoder.
+                        trace.once("talk", "first_sound", self.trace_ref)
+                        trace.sample("talk", "decode_ms", trace.ms_since(getattr(self, "_talk_last_at", 0.0)), self.trace_ref)
+                        trace.level("talk", "voice", frame, self.trace_ref)
                     self._note_voice(frame)
                     if getattr(self, "_stopping", False):
                         return
@@ -913,6 +960,8 @@ class AudioBridge:
                         self.clear_pre_answer()
                         continue
                     if mode == "hold":
+                        if trace.ON:
+                            trace.once("talk", "voice_held", self.trace_ref)
                         buf_q = getattr(self, "_pre_answer_buf", None)
                         if buf_q is None:
                             buf_q = self._pre_answer_buf = deque(maxlen=PRE_ANSWER_MAX_FRAMES)
@@ -938,6 +987,11 @@ class AudioBridge:
     async def stop(self) -> None:
         self._stopping = True
         self.clear_pre_answer()
+        if trace.ON:
+            trace.event("talk", "stop", self.trace_ref, cpu_ms=trace.cpu_ms(self._talk_proc),
+                        auth_fail=self.stats["auth_fail"], replayed=self.stats["replayed"])
+            trace.end(self.trace_ref, "audio")
+            trace.end(self.trace_ref, "talk")
         for task in list(self._tasks):
             task.cancel()
         if self._talk_proc and self._talk_proc.returncode is None:
@@ -1067,6 +1121,7 @@ async def log_stderr(proc: asyncio.subprocess.Process, label: str,
     if not proc.stderr:
         return
     closing = False
+    tref, name = trace.current(), label.lower().replace(" ", "_")
     try:
         while line := await proc.stderr.readline():
             text = line.decode(errors="replace").rstrip()
@@ -1074,6 +1129,11 @@ async def log_stderr(proc: asyncio.subprocess.Process, label: str,
             # After "immediate exit requested" we asked for the shutdown:
             # the lines that follow (muxer, trailer, file) are not failures.
             closing = closing or "immediate exit requested" in low
+            if trace.ON and not closing:
+                # Of what ffmpeg says, only how often it had to patch the picture.
+                trace.once(name, "first_complaint", tref)
+                trace.count(name, "concealed" if any(c in low for c in DECODER_CONCEALMENT) else "other",
+                            1, tref)
             benign = (closing or "exiting normally" in low
                       or (concealment_is_normal and any(c in low for c in DECODER_CONCEALMENT))
                       or (timeout_is_normal and ("operation timed out" in low
@@ -1085,3 +1145,6 @@ async def log_stderr(proc: asyncio.subprocess.Process, label: str,
                 _LOGGER.debug("%s: %s", label, text)
     except asyncio.CancelledError:
         pass
+    finally:
+        if trace.ON:
+            trace.end(tref, name)

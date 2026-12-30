@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 
 from . import media_handler as media
+from . import perf_trace as trace
 from .homekit_audio import _MASK32, _Datagrams, _signed16, _signed32, is_rtcp
 from .srtp import SRTCPContext, SRTPContext
 
@@ -82,6 +83,8 @@ def _ssrc(packet: bytes) -> int:
 
 class DirectVideo:
     """A video session to one phone, from the port we gave it."""
+
+    trace_ref = trace.NO_CALL    # the view, for the trace
 
     def __init__(self, sock: socket.socket, phone_addr: tuple[str, int],
                  srtp_key_b64: str, ssrc: int, payload_type: int) -> None:
@@ -157,6 +160,8 @@ class DirectVideo:
         group and anchoring to the live stream, or a packet is lost."""
         prefix = prefix or []
         packets = list(prefix) + list(backlog)
+        if trace.ON:
+            trace.event("video", "begin", self.trace_ref, packets=len(packets))
         if backlog:
             first_seq = _seq(backlog[0])
             k = 0
@@ -202,6 +207,8 @@ class DirectVideo:
         prefix = list(prefix or [])
         backlog = list(backlog)
         packets = prefix + backlog
+        if trace.ON:
+            trace.event("video", "switch_source", self.trace_ref, packets=len(packets))
         prev_ssrc = self._panel_ssrc
         now = time.monotonic()
 
@@ -459,6 +466,8 @@ class DirectVideo:
         except OSError as err:
             _LOGGER.debug("HomeKit: video RTP send failed: %s", err)
             return
+        if trace.ON:
+            trace.rtp("video", "to_phone", rtp, _VIDEO_CLOCK, self.trace_ref, video=True)
         if not self.stats["packets"] and self.on_first_packet:
             try:
                 self.on_first_packet()
@@ -499,6 +508,8 @@ class DirectVideo:
             except OSError as err:
                 _LOGGER.debug("HomeKit: video RTCP SR send failed: %s", err)
                 return
+            if trace.ON and not self._sr_sent:
+                trace.event("video", "first_report_sent", self.trace_ref)
             self._sr_sent = True
 
     async def _sr_loop(self) -> None:
@@ -525,6 +536,8 @@ class DirectVideo:
             if pt == 206 and fmt in (1, 4):   # PLI, FIR: "send me a keyframe"
                 name = "PLI" if fmt == 1 else "FIR"
                 self.stats["keyframe_requests"] += 1
+                if trace.ON:
+                    trace.event("video", "keyframe_request", self.trace_ref)
                 if self.stats["keyframe_requests"] <= 3:
                     _LOGGER.info("HomeKit: the phone asks for a keyframe (%s)", name)
             elif pt == 205:
@@ -584,6 +597,8 @@ class DirectVideo:
             return
         kbps = max(1, lowest_bps // 1000)
         self.stats["tmmbr_last_kbps"] = kbps
+        if trace.ON:
+            trace.event("video", "bitrate_request", self.trace_ref, kbps=kbps)
         prev_min = self.stats["tmmbr_min_kbps"]
         self.stats["tmmbr_min_kbps"] = kbps if prev_min is None else min(prev_min, kbps)
         if self.on_tmmbr:
@@ -601,6 +616,8 @@ class DirectVideo:
                 return
             if struct.unpack_from("!I", packet, off)[0] != self._ssrc:
                 continue
+            if trace.ON:
+                trace.phone_report("video", packet[off:off + 24], _VIDEO_CLOCK, self.trace_ref)
             self.stats["rr_fraction_lost"] = packet[off + 4]
             # RFC 3550 §6.4.1: 24-bit signed two's-complement cumulative lost
             # (can be negative when duplicate packets arrive).
@@ -631,6 +648,10 @@ class DirectVideo:
             self._tr.close()
             self._tr = None
         st = self.stats
+        if trace.ON:
+            trace.event("video", "stop", self.trace_ref, **{
+                k: v for k, v in st.items() if k != "rtcp_in" and v is not None})
+            trace.end(self.trace_ref, "video")
         tmmbr_info = (
             f" | TMMBR min={st['tmmbr_min_kbps']}k last={st['tmmbr_last_kbps']}k"
             if st["tmmbr_last_kbps"] is not None else ""

@@ -38,6 +38,27 @@ def test_a_person_reopening_a_view_is_not_taken_for_a_reflex(monkeypatch):
     assert calls == [None]
 
 
+def test_a_reflex_is_told_from_a_person_with_another_viewer_still_there(monkeypatch):
+    """A viewer that stays (a HomeKit view held for the second ring) must not
+    make the reopening of /av after a call look like a person's."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    for name, value in (("in_call", True), ("calling", False), ("registered", True)):
+        monkeypatch.setattr(hub_mod.sip, name, value, raising=False)
+    monkeypatch.setattr(hub_mod.sip, "ringing", lambda: False)
+
+    async def main():
+        h._stream_viewers = 3
+        await h.stream_closed()      # in a call: someone just left, no reflex to expect
+        during = h._viewers_left_at
+        monkeypatch.setattr(hub_mod.sip, "in_call", False, raising=False)
+        h._auto_ended_at = hub_mod.time.monotonic()
+        await h.stream_closed()      # the call is over: this one is its EOF
+        return during, await h.stream_opened()
+
+    assert asyncio.run(main()) == (-1e9, False)
+
+
 def test_whether_the_last_viewer_leaving_ends_the_call(monkeypatch):
     """The public question a HomeKit view asks instead of reading the hub's
     private counters."""

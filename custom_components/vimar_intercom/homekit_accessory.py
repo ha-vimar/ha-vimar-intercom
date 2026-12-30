@@ -67,6 +67,7 @@ from pyhap.util import to_base64_str
 
 from . import homekit_media as hkm
 from . import media_handler as media
+from . import perf_trace as trace
 from . import runtime as R
 from . import sip_client as sip
 from .const import (
@@ -135,6 +136,16 @@ FRAME_KEEP_EVERY = 1.0
 # Minimum interval between TMMBR-triggered transcoder restarts so rapid RTCP
 # bursts from iOS / HomeHub do not thrash ffmpeg.
 RECONFIGURE_MIN_INTERVAL = 3.0
+# A visitor who presses the bell again makes a 40517 hang up and ring anew
+# (1.6 s later, seen live): an open view waits this long for that second ring.
+RERING_GRACE = 3.0
+# Only while the ring is this young. Later the panel hangs up because the visit
+# is over, and the view must close at once instead of freezing for RERING_GRACE.
+RERING_RING_AGE = 20.0
+# How long an unanswered ring keeps its spare cellular encoder running. Phones
+# opened 5-6 s into the ring. After this it starts again when a phone asks for
+# a session, 0.5-0.7 s ahead of the stream itself on 4G/5G.
+STANDBY_KEEP = 10.0
 # Bounded restart delays after an unexpected mid-call transcoder exit or failed
 # startup, so cellular/HomeHub views promoted back onto transcoded video instead
 # of staying stuck on raw ~1.5 Mbit/s panel RTP for the rest of the call.
@@ -335,6 +346,8 @@ class VimarDoorbell(Camera):
                 # closing it right as stream_opened() lets it join the ring.
                 info["call_gen"] = self._call_gen
                 continue
+            if info.get("held"):
+                continue    # already off the call's media (_hold_views)
             gen = info.get("call_gen")
             if gen is not None and gen != self._call_gen:
                 self._detach_session_media(info)
@@ -375,6 +388,10 @@ class VimarDoorbell(Camera):
     def on_call_started(self) -> None:
         """A call was answered (e.g. from the HA card or service): retire any
         unused cellular ring standby when no HomeKit view is active or opening."""
+        if getattr(self, "_ring_gen", None) == self._call_gen:
+            self._ring_connected = True
+        # A call that did not come from the second ring: not theirs to see.
+        self._release_held()
         if (
             not self._live_sessions()
             and not getattr(self, "_standby_wanted", False)
@@ -392,20 +409,126 @@ class VimarDoorbell(Camera):
             self._answered = False
             # A different dialog can already have 183 video when the ring
             # callback runs. A repeated press in the same preview keeps it.
-            cid = sip.pending_incoming.get("cid") if sip.ringing() else None
+            ringing = sip.ringing()
+            cid = sip.pending_incoming.get("cid") if ringing else None
+            panel = _panel_id(sip.pending_incoming.get("caller_uri")) if ringing else None
             previous = getattr(self, "_ring_cid", None)
+            if not cid or cid != previous:
+                self._ring_at, self._ring_connected = time.monotonic(), False
             if not hkm.video_ready(self._hub) or (cid and previous and cid != previous):
                 self._advance_generation(preserve_opening=True)
             self._ring_cid = cid
             self._ring_gen = self._call_gen
+            self._ring_panel = panel
+            self._settle_held(panel)
         self._char_ring.set_value(0)
         if self._char_ring_switch is not None:
             self._char_ring_switch.set_value(0)
         _LOGGER.info("HomeKit: ring sent to the doorbell")
+        if trace.ON:
+            trace.event("homekit", "ring_sent")
         if self._smooth:
             # Early media brings the video now: the encoder warms up while
             # whoever is at home picks up the phone.
             self._spawn(self._prewarm(self._call_gen))
+
+    # ── the same visitor rings again ──
+
+    _ring_at = -1e9                 # monotonic: when the current ring started
+    _ring_connected = False         # that ring was answered, by anyone
+    _ring_panel: str | None = None  # who is ringing
+    _held_panel: str | None = None  # whose second ring the held views wait for
+    _held_timer: asyncio.TimerHandle | None = None
+
+    def _held(self) -> list[dict]:
+        return [i for i in self.sessions.values() if i.get("held") and not i.get("stopping")]
+
+    def _may_ring_again(self) -> bool:
+        """The call that just ended may be a visitor pressing the bell twice:
+        the panel ended it, not us nor another device, and it was a young ring."""
+        if (self._closed or not self._ring_panel
+                or getattr(self, "_ring_gen", None) != self._call_gen
+                or time.monotonic() - self._ring_at > RERING_RING_AGE
+                or getattr(self._hub, "hanging_up", False)
+                or getattr(sip, "local_hangup", lambda: False)()):
+            return False
+        pending = sip.pending_incoming
+        return self._ring_connected or bool(
+            (pending.get("cancelled") or pending.get("peer_ended"))
+            and not pending.get("cancelled_elsewhere"))
+
+    def _hold_views(self) -> None:
+        """Keep the open views for RERING_GRACE instead of closing them.
+
+        A closed view does not come back: the phone stays on its dead picture
+        while the second ring goes unanswered. A held one is cut off from the
+        media like a closing one (last picture, silence, Talk discarded) and
+        keeps the old call generation, so nothing of another call can reach it
+        until _settle_held gives it the new one.
+        """
+        for info in self.sessions.values():
+            if ("proc" not in info or info.get("starting") or info.get("stopping")
+                    or info.get("video") is None or info.get("tap") is None
+                    or info.get("bridge") is None):
+                continue    # still opening, or a view without the panel's video
+            info["held"] = True
+            info.pop("video_tc", None)
+            info.pop("awaiting_tc", None)
+            detach = info.pop("video_detach", None)
+            if detach:
+                detach()
+            black = self._detach_placeholder(info)    # the ring had no video yet
+            if black is not None:
+                self._retire_proc(black)
+            info["tap"].pause()
+            info["bridge"].clear_pre_answer()
+            if trace.ON:
+                ref = trace.session_ref(info)
+                trace.event("homekit", "view_held", ref)
+                # Finalize this call's per-view totals now and pause media
+                # tracing while held so hold-period silence fill never bleeds
+                # into the ended call as missing audio.
+                for layer in ("video", "audio", "talk"):
+                    trace.end(ref, layer)
+                info["video"].trace_ref = info["tap"].trace_ref = info["bridge"].trace_ref = trace.PAUSED
+        if self._held():
+            self._held_panel = self._ring_panel
+            self._held_timer = asyncio.get_running_loop().call_later(RERING_GRACE, self._release_held)
+
+    def _release_held(self) -> None:
+        """Nobody rang again, or someone else did: close the held views."""
+        self._settle_held(None)
+
+    def _settle_held(self, panel: str | None) -> None:
+        """A ring from `panel` (None: no ring): the held views move to it if it
+        is the same panel's, or close."""
+        if self._held_timer is not None:
+            self._held_timer.cancel()
+            self._held_timer = None
+        same = panel is not None and panel == self._held_panel
+        self._held_panel = None
+        for info in self._held():
+            del info["held"]
+            if same:
+                self._hand_over(info)
+            else:
+                info["stopping"] = True
+                info["_end_task"] = self._spawn(self._end_from_panel(info))
+
+    def _hand_over(self, info) -> None:
+        """Move a held view to the ring that is on now: same session, same
+        picture on the phone, the new ring's video, sound and Talk."""
+        info["call_gen"] = self._call_gen
+        video, tap, bridge = info["video"], info["tap"], info["bridge"]
+        if trace.ON:
+            video.trace_ref = tap.trace_ref = bridge.trace_ref = trace.session_ref(info, opening=True)
+            trace.event("homekit", "view_handed_over", video.trace_ref)
+        _LOGGER.info("HomeKit: the visitor rang again, the open view moves to the new ring")
+        bridge.new_ring()
+        tap.attach()
+        info["video_upgrade_task"] = self._spawn(self._upgrade_ring_video(info, {}, video))
+        if self._answer_on_open:
+            self._spawn(self._answer_for(info, "view still open"))
 
     async def _prewarm(self, gen: int | None = None) -> None:
         if gen is None:
@@ -442,12 +565,44 @@ class VimarDoorbell(Camera):
             task.cancel()
         self._standby_task = None
         self._standby_task_gen = None
+        self._cancel_standby_expiry()
         standby = getattr(self, "_standby_transcoder", None)
         if standby is None:
             return
         self._standby_transcoder = None
+        if trace.ON:
+            trace.event("homekit", "standby_retired")
         hkm.remove_video_sink(standby.feed, standby.video_proto)
         self._retire(standby.stop)
+
+    _standby_expiry: asyncio.TimerHandle | None = None
+    _standby_expired_gen: int | None = None  # the ring whose standby stopped early
+
+    def _cancel_standby_expiry(self) -> None:
+        if self._standby_expiry is not None:
+            self._standby_expiry.cancel()
+            self._standby_expiry = None
+
+    def _expire_standby(self, gen: int) -> None:
+        """Nobody has opened this ring for STANDBY_KEEP: stop paying for the
+        spare encoder. The primary one goes on, it also makes the photos."""
+        self._standby_expiry = None
+        if (gen != self._call_gen or getattr(self, "_standby_transcoder", None) is None
+                or getattr(self, "_standby_wanted", False) or self._live_sessions()):
+            return
+        self._standby_expired_gen = gen
+        self._retire_standby()
+
+    def _rewarm_standby(self) -> None:
+        """A phone asks for a session late in the ring: start the spare encoder
+        again now, so it is running by the time a cellular view starts."""
+        gen = self._standby_expired_gen
+        if (gen is None or gen != self._call_gen or self._closed or self._hub.in_call
+                or not sip.ringing() or self._live_sessions()):
+            return
+        self._standby_expired_gen = None
+        self._standby_task_gen = gen
+        self._standby_task = self._spawn(self._prewarm_standby(gen))
 
     async def _prewarm_standby(self, gen: int) -> None:
         """Warm a cellular-tier (132 kbit/s, 480x360) ring encoder alongside
@@ -516,9 +671,14 @@ class VimarDoorbell(Camera):
                     prev = getattr(self, "_standby_transcoder", None)
                     self._standby_transcoder = standby
                     adopted = True
+                    self._cancel_standby_expiry()
+                    self._standby_expiry = asyncio.get_running_loop().call_later(
+                        STANDBY_KEEP, self._expire_standby, gen)
                     if prev is not None and prev is not standby:
                         hkm.remove_video_sink(prev.feed, prev.video_proto)
                         to_stop = prev
+                    if trace.ON:
+                        trace.event("homekit", "standby_ready")
                     _LOGGER.debug(
                         "HomeKit: standby cellular ring transcoder ready (%dx%d@%dfps %dk)",
                         standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
@@ -616,8 +776,9 @@ class VimarDoorbell(Camera):
             _mark(session_info, "answer")
 
     def _live_sessions(self) -> bool:
-        """A view is open, or opening, and not closing."""
+        """A view is open, or opening, and not closing or held between rings."""
         return any(("proc" in i or i.get("starting")) and not i.get("stopping")
+                   and not i.get("held")
                    for i in self.sessions.values())
 
     def _first_audio(self, session_info) -> None:
@@ -666,7 +827,7 @@ class VimarDoorbell(Camera):
         targets = [
             info["v_target"]
             for info in self.sessions.values()
-            if info.get("v_target") and not info.get("stopping")
+            if info.get("v_target") and not info.get("stopping") and not info.get("held")
         ]
         if extra:
             targets.append(extra)
@@ -1080,6 +1241,8 @@ class VimarDoorbell(Camera):
                         hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
                         self._retire(old_same_call.stop)
                         await asyncio.sleep(0)
+                    if trace.ON:
+                        trace.event("homekit", "standby_promoted")
                     _LOGGER.info(
                         "HomeKit: promoted warm standby transcoder (%dx%d@%dfps %dk)",
                         standby.max_width, standby.max_height, standby.max_fps, standby.max_bitrate,
@@ -1240,6 +1403,8 @@ class VimarDoorbell(Camera):
         if not self._smooth or self._closed or not hkm.video_ready(self._hub):
             return
         _LOGGER.debug("HomeKit: reconfiguring transcoder (%s)", reason)
+        if trace.ON:
+            trace.event("homekit", "reconfigure", kbps=self._effective_video_target().get("max_bitrate"))
         await self._ensure_transcoder(allow_upscale=True, exact_bounds=exact_bounds)
 
     def _on_tmmbr(self, session_info, kbps: int) -> None:
@@ -1264,14 +1429,17 @@ class VimarDoorbell(Camera):
         effective = self._effective_video_target(session_info.get("v_target"))
         if self._transcoder_fits(tc, effective, allow_upscale=True):
             return
-        if self._transcoder_lock.locked():
-            # A transcoder start/replacement is already in flight; coalesce this
-            # TMMBR into a short deferred check instead of queuing a competing
-            # reconfigure or prematurely stamping _last_reconfigure_at.
-            self._schedule_reconfigure(0.25, reason=f"TMMBR {capped}k (in-flight)")
-            return
         now = time.monotonic()
         wait = RECONFIGURE_MIN_INTERVAL - (now - self._last_reconfigure_at)
+        if self._transcoder_lock.locked():
+            # A transcoder start/replacement is already in flight; coalesce this
+            # TMMBR into a deferred check instead of queuing a competing
+            # reconfigure or prematurely stamping _last_reconfigure_at, still
+            # honoring RECONFIGURE_MIN_INTERVAL so a stale pre-upgrade TMMBR
+            # arriving during reconfigure_stream cannot thrash back down 250 ms
+            # later.
+            self._schedule_reconfigure(max(0.25, wait), reason=f"TMMBR {capped}k (in-flight)")
+            return
         if wait > 0:
             # Inside the rate-limit interval: coalesce into one delayed
             # reconciliation instead of dropping the final requested bitrate.
@@ -1286,6 +1454,7 @@ class VimarDoorbell(Camera):
     async def _stop_transcoder(self) -> None:
         self._cancel_transcoder_retry()
         self._standby_wanted = False
+        self._cancel_standby_expiry()
         standby_task = getattr(self, "_standby_task", None)
         self._standby_task = None
         self._standby_task_gen = None
@@ -1328,6 +1497,21 @@ class VimarDoorbell(Camera):
     # ── snapshot ──
 
     async def async_get_snapshot(self, image_size) -> bytes:
+        """The picture for the Home tile and the ring notification."""
+        if not trace.ON:
+            return await self._get_snapshot(image_size)
+        ref, started = trace.live(), time.monotonic()
+        trace.event("snapshot", "request", ref)
+        frame = await self._get_snapshot(image_size)
+        tc = self._transcoder
+        source = ("idle" if frame is hkm.IDLE_IMAGE
+                  else "encoder" if tc is not None and frame is tc.last_jpeg
+                  else "grabber" if frame is hkm.last_frame()
+                  else "kept")
+        trace.event("snapshot", f"from_{source}", ref, ms=trace.ms_since(started), **trace.picture(frame))
+        return frame
+
+    async def _get_snapshot(self, image_size) -> bytes:
         """The latest frame of this call or ring, else the last one we saw.
 
         The frame grabber drops its image when the call ends; the Home tile
@@ -1520,6 +1704,9 @@ class VimarDoorbell(Camera):
             # start_stream works waits for it, then closes what it opened.
             "lock": asyncio.Lock(),
         }
+        self._rewarm_standby()
+        if trace.ON:
+            trace.event("homekit", "setup", trace.session_ref(self.sessions[session_id], opening=True))
         _LOGGER.debug("HomeKit: session %s, phone %s v%d a%d, ours v%d a%d",
                       session_id, address, target_video_port, target_audio_port,
                       local_v_port, local_a_port)
@@ -1554,6 +1741,12 @@ class VimarDoorbell(Camera):
         session_info["starting"] = True
         # The view's timeline: every stage in ms from here (see _mark).
         session_info["t0"], session_info["timeline"] = time.monotonic(), {}
+        if trace.ON:
+            cfg = {k: stream_config.get(k) or 0 for k in ("width", "height", "fps")}
+            trace.event("homekit", "start", trace.session_ref(session_info, opening=True),
+                        kbps=stream_config.get("v_max_bitrate") or 0,
+                        ptime_ms=stream_config.get("a_packet_time") or 0,
+                        audio_khz=stream_config.get("a_sample_rate") or 0, **cfg)
         try:
             async with session_info["lock"]:
                 ok = await self._open_stream(session_info, stream_config)
@@ -1582,6 +1775,11 @@ class VimarDoorbell(Camera):
 
     async def _open_call(self, session_info) -> bool:
         """Get a call (or the ring preview) carrying media for this view."""
+        if not sip.ringing():
+            # Another phone is placing a new outgoing call while a previous
+            # ring's view was held: release that held view immediately so its
+            # viewer slot and bitrate constraints do not interfere.
+            self._release_held()
         session_info["_opening_call"] = True
         try:
             opened = await self._hub.stream_opened(reflex_guard=False)
@@ -1712,6 +1910,8 @@ class VimarDoorbell(Camera):
                 raise result
         if video_mode is None or not audio_ok or session_info.get("stopping"):
             return False
+        if trace.ON:
+            trace.event("homekit", "started", trace.session_ref(session_info))
         _LOGGER.info("HomeKit: stream started to %s (PID %d, video %s, cfg %s) in %d ms (%s)",
                      session_info["address"], session_info["proc"].pid, video_mode,
                      _format_stream_config(stream_config),
@@ -1734,6 +1934,8 @@ class VimarDoorbell(Camera):
             video = DirectVideo(session_info["v_sock"], (address, v_port),
                                 session_info["v_srtp_key"], session_info["v_ssrc"], v_pt)
             session_info["video"] = video
+            if trace.ON:
+                video.trace_ref = trace.session_ref(session_info)
             video.on_first_packet = lambda: self._on_video_first_packet(session_info)
             video.on_tmmbr = lambda kbps: self._on_tmmbr(session_info, kbps)
             await video.open()
@@ -2033,6 +2235,9 @@ class VimarDoorbell(Camera):
             )
             raise
         session_info["tap"] = tap
+        if trace.ON:
+            tap.trace_ref = trace.session_ref(session_info)
+            trace.event("audio", "tap_created", tap.trace_ref)
         if self._session_stale(session_info):
             return False
         rate = int(stream_config.get("a_sample_rate") or 16) * 1000
@@ -2054,6 +2259,8 @@ class VimarDoorbell(Camera):
             lambda: self._flush_session_pre_answer(session_info)
         )
         session_info["bridge"] = bridge
+        if trace.ON:
+            bridge.trace_ref = trace.session_ref(session_info)
         await bridge.start()
         if self._session_stale(session_info):
             return False
@@ -2142,14 +2349,21 @@ class VimarDoorbell(Camera):
 
         HomeKit gives an accessory no way to close the Home app's viewer, but
         ending the session stops the audio and frees the slot at once.
+
+        Except right after a visitor pressed the bell twice: the panel hangs up
+        only to ring again, and the views wait for that ring (_hold_views).
         """
+        self._release_held()    # held for an earlier ring, which never came
+        if self._may_ring_again():
+            self._hold_views()
         self._answered = False
         self._ring_cid = None
         self._advance_generation()
         for info in list(self.sessions.values()):
             # Views still starting too: they would come up frozen and silent,
             # and keep their place among the hub's viewers.
-            if ("proc" in info or info.get("starting")) and not info.get("stopping"):
+            if (("proc" in info or info.get("starting")) and not info.get("stopping")
+                    and not info.get("held")):
                 self._spawn(self._end_from_panel(info))
 
     async def _end_from_panel(self, session_info) -> None:
@@ -2169,6 +2383,9 @@ class VimarDoorbell(Camera):
         """
         self._cancel_pending_reconfigure()
         self._cancel_transcoder_retry()
+        if self._held_timer is not None:
+            self._held_timer.cancel()
+            self._held_timer = None
         await asyncio.gather(
             *(self._close_session(info) for info in list(self.sessions.values())),
             return_exceptions=True)
@@ -2238,6 +2455,14 @@ class VimarDoorbell(Camera):
             # Detach again after start_stream finishes in case any sink/bridge
             # was attached just before start_stream saw stopping=True.
             self._detach_session_media(session_info)
+            started = time.monotonic()
+            if trace.ON:
+                ref = trace.session_ref(session_info)
+                trace.event("homekit", "close", ref,
+                            audio_cpu_ms=trace.cpu_ms(session_info.get("proc")))
+                for part in (session_info.get("video"), session_info.get("tap"), session_info.get("bridge")):
+                    if getattr(part, "trace_ref", None) == trace.PAUSED:
+                        part.trace_ref = ref
             try:
                 # fast: these only write RTP, and our BYE to the panel comes after.
                 await stop_ffmpeg(session_info.get("proc"), fast=True)
@@ -2265,6 +2490,8 @@ class VimarDoorbell(Camera):
                 # Whatever failed above, the hub gets its viewer back, or the
                 # call it placed for this view is never hung up.
                 session_info["closed_at"] = time.monotonic()
+                if trace.ON:
+                    trace.event("homekit", "closed", trace.session_ref(session_info), ms=trace.ms_since(started))
                 if session_info.pop("viewer", False):
                     await self._hub.stream_closed()
                     await self._hang_up_if_last(expected_gen=session_info.get("call_gen"))
@@ -2295,6 +2522,22 @@ class VimarDoorbell(Camera):
             return
         if self._live_sessions():
             return
+        # If a recently released held view (or other closing view) has not yet
+        # returned its hub viewer slot, wait for it so an abandoned outgoing
+        # call hangs up immediately instead of waiting for STREAM_HANGUP_DELAY.
+        cur = asyncio.current_task()
+        pending = [
+            t for i in list(self.sessions.values())
+            if i.get("stopping") and i.get("viewer")
+            for t in (i.get("closing") or i.get("_end_task"),)
+            if t is not None and t is not cur and not t.done()
+        ]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            if expected_gen is not None and expected_gen != self._call_gen:
+                return
+            if self._live_sessions():
+                return
         if self._hub.should_hang_up_for_viewers(self._answered):
             self._answered = False
             gen = self._call_gen
@@ -2342,12 +2585,18 @@ class VimarDoorbell(Camera):
             session_info["v_target"] = merged
             _LOGGER.info("HomeKit: stream reconfigure for %s (%s)",
                          session_info.get("address"), _format_stream_config(stream_config))
-            if self._smooth and not session_info.get("stopping"):
+            if self._smooth and not session_info.get("stopping") and not session_info.get("held"):
+                self._cancel_pending_reconfigure()
                 self._last_reconfigure_at = time.monotonic()
                 bounds_changed = any(k in target for k in ("max_width", "max_height", "max_fps"))
                 await self._reconfigure_transcoder(
                     reason="reconfigure", exact_bounds=bounds_changed)
         return True
+
+
+def _panel_id(uri: str | None) -> str | None:
+    """The number of who rings: "sip:55001@domain" -> "55001"."""
+    return (uri or "").rpartition("sip:")[2].partition("@")[0].partition(";")[0] or None
 
 
 def _effective_session_bitrate(session_info: dict) -> int | None:
@@ -2414,6 +2663,8 @@ def _mark(session_info, stage: str) -> None:
     if timeline is None or stage in timeline:
         return
     timeline[stage] = ms = _elapsed_ms(session_info)
+    if trace.ON:
+        trace.event("homekit", stage.replace(" ", "_"), trace.session_ref(session_info))
     _LOGGER.debug("HomeKit: timeline %s +%d ms (session %s)", stage, ms,
                   session_info.get("id"))
 

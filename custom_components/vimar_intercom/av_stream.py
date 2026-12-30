@@ -11,6 +11,7 @@ import subprocess
 
 from . import homekit_audio
 from . import media_handler as media
+from . import perf_trace as trace
 from .const import DECODER_CONCEALMENT, FFMPEG_AV_AUDIO_PORT, FFMPEG_AV_VIDEO_PORT
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ class AvRtp:
     def follow(self, seq: int) -> None:
         """Number seq as the one after the newest packet sent. Alone (a jump on
         the same SSRC) it leaves the clock alone: ffmpeg syncs audio on it."""
+        if trace.ON:
+            trace.event("rtp", "follow")
         if self.head is not None:
             self.seq_off = (self.head + 1 - seq) & 0xFFFF
 

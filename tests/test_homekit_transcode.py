@@ -1321,3 +1321,64 @@ def test_no_output_rounds_the_panels_timestamps(monkeypatch):
             assert o.count("-enc_time_base") == 1
             i = o.index("-enc_time_base")
             assert o[i + 1] == "1:90000" and i < o.index("-c:v")
+
+
+def test_output_timestamps_follow_true_capture_time_across_panel_pause(monkeypatch):
+    """Early AUD flush causes ffmpeg to stamp frame N+1 with frame N's closing
+    timestamp. Across a ~500 ms 40517 resolution-switch pause that left frame
+    N+1 ~500 ms in the past, spiking Home Hub RTCP jitter and triggering FIRs.
+    _from_encoder() remaps every packet of each output frame back to its true
+    input capture timestamp while preserving frame_delays and monotonicity."""
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t, _ = _capturing()
+    out_pkts: list[bytes] = []
+    t.add_sink(out_pkts.append)
+    addr = ("127.0.0.1", 5555)
+
+    # 3 frames at 25 fps (3600 ticks), then a 500 ms (+45000 ticks) panel pause,
+    # then 2 frames at 15 fps (6000 ticks).
+    in_ts = [9000, 12600, 16200, 61200, 67200]
+    for i, ts_val in enumerate(in_ts):
+        clock["t"] = (ts_val - in_ts[0]) / 90000.0
+        t._send(_pkt(_START, seq=2 * i, ts=ts_val, marker=False))
+        t._send(_pkt(_END, seq=2 * i + 1, ts=ts_val, marker=True))
+        if i == 1:
+            continue  # duplicate AUD label (0), dropped by select
+        # ffmpeg emits frame i with frame i-1's timestamp (label = in_ts[i-1] - 9000)
+        label_delta = 0 if i == 0 else in_ts[i - 1] - in_ts[0]
+        raw_out_ts = 777 + label_delta
+        clock["t"] += 0.005
+        # Multi-packet output frame on the post-pause IDR (i == 3)
+        if i == 3:
+            t._from_encoder(_pkt(_START, seq=100, ts=raw_out_ts, marker=False), addr)
+            t._from_encoder(_pkt(_END, seq=101, ts=raw_out_ts, marker=True), addr)
+        else:
+            t._from_encoder(_pkt(b"\x41", seq=90 + i, ts=raw_out_ts, marker=True), addr)
+
+    emitted_ts = [struct.unpack_from("!I", p, 4)[0] for p in out_pkts]
+    # Expected true capture timestamps anchored at 777:
+    # i=0: 777 + 0, i=2: 777 + 7200, i=3 (2 pkts): 777 + 52200, i=4: 777 + 58200
+    assert emitted_ts == [777, 777 + 7200, 777 + 52200, 777 + 52200, 777 + 58200]
+    # Gap across the 500 ms pause is the true 45000 ticks (500 ms), not 3600 (40 ms)!
+    assert emitted_ts[2] - emitted_ts[1] == 45000
+    assert emitted_ts[4] - emitted_ts[3] == 6000
+    assert [round(d * 1000) for d in t.frame_delays] == [5, 5, 5, 5]
+
+    # Monotonicity fallback: an unmatched frame whose raw_ts lands at/behind the
+    # last remapped timestamp still advances monotonically without colliding.
+    t._in_at.clear()
+    t._in_true.clear()
+    # raw_ts = 777 + 58200 (advances past prev raw_ts = 777 + 52200 by +6000,
+    # equal to last remapped_ts = 777 + 58200) -> must step forward by +6000.
+    t._from_encoder(_pkt(b"\x41", seq=105, ts=777 + 58200, marker=True), addr)
+    assert struct.unpack_from("!I", out_pkts[-1], 4)[0] == 777 + 64200
+
+
+def test_in_true_evicts_alongside_in_at():
+    """_in_true stays bounded to FRAME_DELAY_KEEP entries in lockstep with _in_at."""
+    t, _ = _capturing()
+    for i in range(tc.FRAME_DELAY_KEEP + 5):
+        t._send(_pkt(b"\x41\x01", seq=i, ts=i * 6000, marker=False))
+    assert len(t._in_at) == tc.FRAME_DELAY_KEEP
+    assert set(t._in_true) == set(t._in_at)

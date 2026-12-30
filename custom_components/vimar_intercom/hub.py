@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from . import away_tts, frame_grabber, log_redact, rest_client, validate, webhook
 from . import const as C
 from . import media_handler as media
+from . import perf_trace as trace
 from . import plant_state as S
 from . import runtime as R
 from . import sip_client as sip
@@ -198,7 +199,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # When the last dialog on the line ended (local UDP: the panel needs a
         # few seconds before it answers the next INVITE, see LOCAL_UDP_SETTLE).
         self._dialog_ended_at = -1e9
-        self._viewers_left_at = -1e9  # monotonic: l'ultimo spettatore di /av se n'è andato
+        self._viewers_left_at = -1e9  # monotonic: last viewer gone, or one gone after the call ended
         self._was_busy = False      # in_call or calling, all'ultimo cambio di stato
         self._photo_task: asyncio.Task | None = None
         self._ring_time: str | None = None  # chiave dell'ultimo squillo nel registro
@@ -470,6 +471,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         return self._call_in_view
 
     @property
+    def hanging_up(self) -> bool:
+        """The call is ending because we hung up, not because the panel did."""
+        return self._hanging_up
+
+    @property
     def call_pending(self) -> bool:
         """Il video può ancora arrivare: chiamata attiva o in partenza (anche un
         auto-call), squillo, o l'app iOS collegata che chiamerà da sé. /av aspetta
@@ -516,7 +522,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         """Evento doorbell → automazioni, e il webhook di inizio squillo."""
         if R.RING_WEBHOOK_URL:
             self._spawn(webhook.fire(R.RING_WEBHOOK_URL), "ring webhook")
+        started = time.monotonic()
         self._call_each(self._ring_callbacks, "Ring")
+        if trace.ON:
+            trace.event("hub", "ring_callbacks", ms=trace.ms_since(started))
 
     def register_video_end_callback(self, callback: Callable) -> Callable[[], None]:
         """Chiamata o squillo finiti: non arriva più video. Restituisce l'annullamento."""
@@ -603,6 +612,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         busy = self._busy_now
         if self._was_busy and not busy:
             self._answered_for_viewers = False
+            if trace.ON:
+                trace.event("call", "idle")
+                trace.call_ending()
             self._auto_ended_at = self._dialog_ended_at = time.monotonic()
             if getattr(self, "_auto_attempting", False):
                 self._auto_video_ended = True
@@ -634,6 +646,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         a few seconds after closing it (the Home app then waits 30 s)."""
         self._stream_viewers += 1
         _LOGGER.info("Stream opened (%d viewers)", self._stream_viewers)
+        if trace.ON:
+            trace.view_opening()
+            trace.event("hub", "stream_opened", viewers=self._stream_viewers, in_call=self._call_in_view)
 
         if self._hangup_task:
             self._hangup_task.cancel()
@@ -647,6 +662,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 await asyncio.wait_for(self._hangup_done.wait(), HANGUP_SETTLE)
             except TimeoutError:
                 pass
+            if trace.ON:
+                trace.event("hub", "waited_hangup", ms=trace.ms_since(started))
             _LOGGER.info("Hang-up in progress: waited %.1fs before calling again",
                          time.monotonic() - started)
             if self._stream_viewers == 0:
@@ -708,6 +725,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 raise
         except Exception as err:  # noqa: BLE001 - TimeoutError included
             _LOGGER.debug("SIP reconnect while a view waits: %s", err or type(err).__name__)
+        if trace.ON:
+            trace.event("hub", "waited_reconnect", ms=trace.ms_since(started))
         _LOGGER.info("SIP reconnect in progress: the view waited %.1fs (%s)",
                      time.monotonic() - started,
                      "registered" if sip.registered else "not registered")
@@ -771,6 +790,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             # Anche un fallito che non è mai arrivato a `calling` (es. squillo in
             # corso): i retry di go2rtc non devono richiamare subito.
             _LOGGER.error("Auto-call failed: %s", msg)
+            if trace.ON:
+                trace.event("hub", "auto_call_failed")
+                trace.call_ending(failed=True)
             if gen is None or gen == self._auto_gen:
                 self._auto_called = False
             self._auto_ended_at = time.monotonic()
@@ -833,6 +855,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         wait = LOCAL_UDP_SETTLE - (time.monotonic() - max(self._dialog_ended_at, last_try))
         if wait <= 0:
             return True
+        if trace.ON:
+            trace.event("hub", "settle", wait_ms=wait * 1000)
         _LOGGER.info("Panel call in %.1fs: the panel is settling after the last call", wait)
         self._panel_retry = True
         try:
@@ -881,7 +905,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
     async def stream_closed(self):
         self._stream_viewers = max(0, self._stream_viewers - 1)
         _LOGGER.info("Stream viewer disconnected (%d remaining)", self._stream_viewers)
-        if self._stream_viewers == 0:
+        # With no call left this is the EOF of the one that ended, whoever else
+        # stays: a HomeKit view held for the second ring made /av reopening by
+        # itself look like a person, and the hub called the panel.
+        if self._stream_viewers == 0 or not self._call_in_view:
             self._viewers_left_at = time.monotonic()
 
         # Anche mentre collega (calling): chi apre la camera e la richiude prima
@@ -949,6 +976,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._hangup_settle = None
         self._hanging_up = True
         self._hangup_done = asyncio.Event()
+        if trace.ON:
+            trace.event("call", "hangup")
+            trace.call_ending()
         return self._hangup_done
 
     def _end_hanging_up(self, done: asyncio.Event | None = None) -> None:
@@ -963,6 +993,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._hangup_settle is not None:
             self._hangup_settle.cancel()
             self._hangup_settle = None
+        if trace.ON and self._hanging_up:
+            trace.event("call", "hangup_done")
         self._hanging_up = False
         if self._hangup_done is not None:
             self._hangup_done.set()
@@ -1053,6 +1085,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._running:
             return
 
+        await asyncio.get_running_loop().run_in_executor(None, trace.refresh)
         sip.init(self._handle_broadcast)
         sip.set_state_callback(self._on_sip_state_change)
         sip.set_model_callback(self._on_model_detected)
@@ -1109,6 +1142,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         await media.stop_media()
         media.close_transports()
         sip.reset_state()  # closes the SIP writer and the UDP socket
+        trace.close()
         _LOGGER.info("Hub stopped")
 
     async def async_call(self, target: str | None = None) -> tuple[bool, str]:
@@ -1483,6 +1517,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if msg_type == "ring_ended":
             self._cancel_away()  # squillo annullato: niente messaggio per lui
             if not self._busy_now:
+                if trace.ON:
+                    trace.event("call", "ring_ended")
+                    trace.call_ending()
                 # Ring preview ended without becoming an answered call: stop any
                 # pending SNAPSHOT_DELAY photo refinement from capturing frames
                 # of a subsequent unrelated outgoing view. Keep _ring_gen intact
@@ -2004,6 +2041,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             remaining = self._keepalive_due(last_tick) - time.monotonic()
             if remaining > 0:
                 await asyncio.sleep(min(remaining, sip.MIN_REGISTER_INTERVAL))
+                # The trace's toggle file: a stat(), so off the loop.
+                await asyncio.get_running_loop().run_in_executor(None, trace.refresh)
                 continue
             last_tick = time.monotonic()
             await self._keepalive_tick()

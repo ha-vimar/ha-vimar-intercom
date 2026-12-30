@@ -145,7 +145,8 @@ def test_cloud_irraggiungibile_all_avvio_si_riprova(monkeypatch):
         data=dict(sip_user=USER, sip_password=PASSWORD, sip_domain=DOMAIN,
                   cloud_proxy="localhost", use_local_udp=False,
                   device_imei="000", device_uuid="uuid-test", av_key="av-key-test"))
-    hass = types.SimpleNamespace(data={}, config=types.SimpleNamespace(language="it"))
+    hass = types.SimpleNamespace(
+        data={}, config=types.SimpleNamespace(language="it", path=lambda name: f"/nonexistent/{name}"))
 
     async def s():
         with pytest.raises(_NotReady):
@@ -1421,6 +1422,63 @@ def test_squillo_biforcato_dal_relay_e_cancel_del_ramo_doppio(monkeypatch):
     run(s())
 
 
+def _slow_dead_call(rig, monkeypatch):
+    """The call up has lost its BYE and its RTP, and a slow browser makes telling
+    everybody that it ended take a while."""
+    monkeypatch.setattr(media, "last_rx_age", lambda: 5.0)
+
+    async def slow(payload):
+        rig.ws_events.append(payload)
+        await asyncio.sleep(0.05)
+    rig.hub.set_ws_broadcast(slow)
+
+
+def test_the_relays_second_branch_cannot_take_the_ring_that_closes_a_dead_call(monkeypatch):
+    """Cloud: a new ring closes a call whose BYE was lost. While that call is being
+    closed the relay's second branch arrives: it still gets the 482, and the ring
+    stays the first branch's (which got a 486, so the relay was left with nothing)."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            rig.ring("ring-dead")
+            await wait_until(lambda: rig.rings == 1)
+            assert (await rig.hub.async_answer())[0]
+            _slow_dead_call(rig, monkeypatch)
+            real = rig.peer.fork_ring("ring-new", "pnl", rig.peer.sdp())
+            await wait_until(lambda: rig.rings == 2)
+            await wait_until(lambda: rig.peer.got(is_(code=183, cid="ring-new")))
+            refused = [(m.code, m.branch == real) for m in rig.peer.got(is_(cid="ring-new"))
+                       if m.code in (482, 486)]
+            assert refused == [(482, False)]
+            assert (await rig.hub.async_answer())[0]
+            ok200 = await rig.peer.wait_for(is_(code=200, cid="ring-new", cseq="INVITE"))
+            assert ok200.branch == real and rig.hub.status == "in_call"
+            rig.bye(ok200)
+            await wait_until(lambda: rig.hub.status == "idle")
+    run(s())
+
+
+def test_a_ring_cancelled_while_it_closes_a_dead_call_does_not_ring(monkeypatch):
+    """Same moment, but the visitor's ring is over before the dead call is closed:
+    its CANCEL gets 200 and the INVITE 487. It rang for 90 s with nobody there."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            rig.ring("ring-dead")
+            await wait_until(lambda: rig.rings == 1)
+            assert (await rig.hub.async_answer())[0]
+            _slow_dead_call(rig, monkeypatch)
+            rig.ring("ring-new")
+            rig.peer.request("CANCEL", "ring-new", 1, "pnl")
+            await rig.peer.wait_for(is_(code=487, cid="ring-new"))
+            assert (await rig.peer.wait_for(is_(cid="ring-new", cseq="CANCEL"))).code == 200
+            await asyncio.sleep(0.2)
+            assert rig.rings == 1 and rig.hub.status == "idle"
+            assert not rig.peer.got(is_(code=183, cid="ring-new"))
+            assert (sip.pending_incoming["resp"] or "").startswith("SIP/2.0 487 ")
+    run(s())
+
+
 def test_relay_che_non_manda_mai_l_ack_la_chiamata_resta_su(monkeypatch):
     """Sul relay cloud l'ACK del nostro 200 OK non arriva mai, anche a chiamata perfetta
     (m4r1k, 40517). Nessun «senza ACK → BYE» (ogni chiamata cloud cadrebbe dopo ~32 s) e
@@ -1544,4 +1602,68 @@ def test_bye_sfidato_con_407_si_autentica_e_chiude(monkeypatch):
             assert "proxy-authorization" not in byes[0].hdrs
             assert "proxy-authorization" in byes[1].hdrs
             assert check_digest(byes[1], "BYE", byes[1].h("proxy-authorization"))
+    run(s())
+
+
+# ─── the visitor presses the bell twice ─────────────────────────────────────
+
+@pytest.mark.parametrize("transport", ["udp", "tls"])
+@pytest.mark.parametrize("end, again", [
+    ("the panel hangs up", True),
+    ("the panel gives up ringing", True),
+    ("we hang up", False),
+    ("watchdog hangs up", False),
+    ("answered on another device", False),
+    ("declined here", False),
+])
+def test_only_the_panel_ending_a_ring_makes_the_view_wait(monkeypatch, transport, end, again):
+    """An open HomeKit view waits for a second ring only when the panel ended the
+    first. It decides as the hub says the video is over, before call_ended and
+    the ring's outcome: whatever it reads must already be right by then."""
+    pytest.importorskip("pyhap")
+    from custom_components.vimar_intercom import homekit_accessory as hk
+
+    async def s():
+        async with Rig(monkeypatch, transport) as rig:
+            await rig.register()
+            acc = hk.VimarDoorbell.__new__(hk.VimarDoorbell)
+            acc._hub, acc._call_gen, acc._closed, acc._smooth = rig.hub, 0, False, False
+            acc._transcoder, acc.sessions, acc._tasks = None, {}, set()
+            acc._char_ring_switch, acc._char_ring = None, types.SimpleNamespace(set_value=lambda _v: None)
+            seen = []
+
+            def ended():
+                seen.append(acc._may_ring_again())
+                acc.on_video_ended()
+
+            rig.hub.register_ring_callback(acc.ring)
+            rig.hub.register_video_end_callback(ended)
+            rig.hub.register_call_start_callback(acc.on_call_started)
+            rig.ring()
+            await rig.peer.wait_for(is_(code=183))
+            await wait_until(lambda: acc._ring_panel, what="the ring")
+            if end in ("the panel hangs up", "we hang up", "watchdog hangs up"):
+                assert (await rig.hub.async_answer())[0]
+                ok = await rig.peer.wait_for(is_(code=200, cseq="INVITE"))
+                to_tag = ok.h("to").split("tag=")[1]
+                rig.peer.request("ACK", "ring-1", 1, "pnl", to_tag=to_tag)
+                await asyncio.sleep(0.05)
+            if end == "the panel hangs up":
+                rig.peer.request("BYE", "ring-1", 2, "pnl", to_tag=to_tag)
+            elif end == "the panel gives up ringing":
+                rig.peer.request("CANCEL", "ring-1", 1, "pnl")
+            elif end == "we hang up":
+                await rig.hub.async_hangup()
+            elif end == "watchdog hangs up":
+                await sip.do_hangup()
+            elif end == "declined here":
+                await sip.do_decline_incoming()
+            else:
+                send = rig.peer.send
+                rig.peer.send = lambda raw: send(raw.replace(
+                    "Max-Forwards", "Reason: SIP;cause=200\r\nMax-Forwards", 1))
+                rig.peer.request("CANCEL", "ring-1", 1, "pnl")
+                rig.peer.send = send
+            await wait_until(lambda: seen, what="the end of the video")
+            assert seen == [again]
     run(s())

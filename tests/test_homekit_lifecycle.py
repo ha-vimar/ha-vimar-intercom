@@ -18,6 +18,12 @@ import pytest
 
 from custom_components.vimar_intercom import homekit_accessory as hk
 from custom_components.vimar_intercom import homekit_files as hkf  # noqa: E402
+from custom_components.vimar_intercom.hub import (  # noqa: E402
+    DOOR_BUSY,
+    DOOR_QUEUED,
+    DOOR_TIMEOUT,
+    DOOR_UNCONFIRMED,
+)
 
 media = hk.media
 from harness.homekit import (  # noqa: E402
@@ -270,6 +276,64 @@ def test_a_gate_that_did_not_open_is_never_shown_open(monkeypatch, caplog):
     assert a._char_lock_current.values == [hk.LOCK_UNKNOWN]
     assert a._char_lock_target.values == [hk.LOCK_SECURED]
     assert any(r.levelname == "ERROR" and "timeout 408" in r.getMessage() for r in caplog.records)
+
+
+def _gate_with_result(result, code):
+    """A HomeKit gate whose door command ends with (False, result, code)."""
+    a = hk.VimarDoorbell.__new__(hk.VimarDoorbell)
+
+    class Char:
+        def __init__(self):
+            self.values = []
+
+        def set_value(self, v):
+            self.values.append(v)
+
+    class Hub:
+        async def async_door(self, **_k):
+            return False, result, code
+
+    a._hub, a._char_lock_current, a._char_lock_target = Hub(), Char(), Char()
+    return a
+
+
+@pytest.mark.parametrize(("result", "code"), [
+    (hk.DOOR_ERROR, 486),          # the intercom answered with a SIP error
+    (hk.DOOR_NOT_REGISTERED, None),  # never sent
+    (hk.DOOR_SEND_FAILED, None),     # never sent
+])
+def test_a_refused_gate_shows_jammed_then_unknown(monkeypatch, result, code):
+    """#236: the Home app must tell a refused open from a success. The command
+    certainly did not open the gate, so it is jammed for a few seconds, then
+    unknown as after any open, and the next tap tries again."""
+    a = _gate_with_result(result, code)
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(hk.asyncio, "sleep", fake_sleep)
+    asyncio.run(a._open_gate())
+    assert a._char_lock_current.values == [hk.LOCK_JAMMED, hk.LOCK_UNKNOWN]
+    assert hk.LOCK_UNSECURED not in a._char_lock_current.values, "never shown open"
+    assert a._char_lock_target.values == [hk.LOCK_SECURED], "the next tap opens again"
+    assert slept == [hk.GATE_JAMMED_SECONDS]
+
+
+@pytest.mark.parametrize(("result", "code"), [
+    (DOOR_TIMEOUT, None),      # no answer over local UDP
+    (DOOR_UNCONFIRMED, 408),   # the cloud relay may still deliver it
+    (DOOR_QUEUED, 202),        # the relay queued it
+    (DOOR_BUSY, None),         # another door command is still in flight
+])
+def test_an_unanswered_gate_is_never_jammed(monkeypatch, result, code):
+    """With no answer the gate may still open (or another command may open it):
+    a jammed tile would be wrong, so it goes straight back to unknown."""
+    a = _gate_with_result(result, code)
+    monkeypatch.setattr(hk, "GATE_JAMMED_SECONDS", 30)        # never waited here
+    asyncio.run(asyncio.wait_for(a._open_gate(), 2))
+    assert a._char_lock_current.values == [hk.LOCK_UNKNOWN]
+    assert a._char_lock_target.values == [hk.LOCK_SECURED]
 
 
 # ─── answering a ring and hanging up (rebased on v1.0.9) ──────────────────────

@@ -55,7 +55,7 @@ One accessory, so the live view shows video, Talk and the gate together:
 | `Speaker` | Voice from the phone to the street |
 | `Doorbell` | The ring notification with the snapshot |
 | `StatelessProgrammableSwitch` (optional) | The ring as a button for Home app automations, pressed at every ring. Off by default |
-| `LockMechanism` "Cancello" (gate) | Opens the door through the same panel as the integration's lock. Reports unlocked, then returns to unknown after 5 s: the intercom only pulses the strike and cannot know whether the gate is shut, so it never reports locked |
+| `LockMechanism` "Cancello" (gate) | Opens the door through the same panel as the integration's lock. Reports unlocked, then returns to unknown after 5 s: the intercom only pulses the strike and cannot know whether the gate is shut, so it never reports locked. An open that certainly failed (the intercom refused it, or the command could not be sent) shows as jammed for 5 s, then unknown; with no answer it goes straight back to unknown, because the gate may still open |
 
 The HAP server listens on port 21099, a fixed port: the phone pairs with it. The pairing state is
 in `.storage/vimar_intercom.<entry>.homekit.state` and the setup code in `.homekit.pin`, both mode

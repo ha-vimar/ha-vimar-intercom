@@ -649,3 +649,24 @@ def test_call_coming_is_a_call_not_an_open_websocket(hub, monkeypatch):
     assert hub.call_pending and not hub.call_coming
     hub._auto_called = True                     # a view's auto-call being placed
     assert hub.call_coming
+
+
+@pytest.mark.parametrize("retry", ["refused", "not registered", "raises"])
+def test_on_local_udp_an_unanswered_open_stays_a_timeout_whatever_the_retry(hub, monkeypatch, retry):
+    """The first copy got no answer, so it may have reached the door: a refused
+    retry does not prove it stayed shut (HomeKit shows a certain failure as jammed)."""
+    answers = iter([(False, "Timeout", None), (False, "Errore: 503", 503)])
+
+    async def send_message(uri, body, extra_headers=None, timeout=15):
+        return next(answers)
+
+    async def do_register():
+        if retry == "raises":
+            raise OSError("socket closed")
+        return retry == "refused"
+
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", True)
+    monkeypatch.setattr(sip, "send_message", send_message)
+    monkeypatch.setattr(sip, "do_register", do_register)
+    assert asyncio.run(hub.async_door(target="55001")) == (False, hub_mod.DOOR_TIMEOUT, None)
+    assert (hub.stats["last_door_result"], hub.stats["last_door_code"]) == (hub_mod.DOOR_TIMEOUT, None)

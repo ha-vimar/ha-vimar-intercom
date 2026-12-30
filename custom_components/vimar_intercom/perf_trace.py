@@ -67,7 +67,7 @@ _SIP_METHODS = frozenset({"invite", "ack", "bye", "cancel", "options", "info", "
                           "register", "notify", "update", "refer", "prack", "subscribe"})
 
 _toggle: str | None = None
-_path: str = os.path.join(tempfile.gettempdir(), FILE_NAME)
+_path: str | None = None  # None: FILE_NAME in the temp folder, looked up in _open()
 _writer: _Writer | None = None
 _full = False                  # MAX_BYTES reached: off until the toggle is removed
 
@@ -104,7 +104,7 @@ def configure(toggle: str | None, path: str | None = None) -> None:
     """Where the toggle file is looked for, and where the events go."""
     global _toggle, _path
     _toggle = toggle
-    _path = path or os.path.join(tempfile.gettempdir(), FILE_NAME)
+    _path = path
 
 
 def refresh() -> bool:
@@ -119,7 +119,10 @@ def refresh() -> bool:
 
 
 def _open() -> None:
-    global ON, _writer
+    global ON, _writer, _path
+    # Here and not in configure(): gettempdir() tries the folder by writing to it,
+    # and configure() runs on the event loop.
+    _path = _path or os.path.join(tempfile.gettempdir(), FILE_NAME)
     flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:

@@ -20,7 +20,7 @@ from . import plant_state as S
 from . import runtime as R
 from . import sdp as SDP
 from . import sip_message as SM
-from .inventory import DeviceInventory
+from .inventory import DeviceInventory, _after_name
 from .sdp import _answer_fits, _loggable, build_sdp, parse_sdp
 from .sip_message import (
     _angle_uri,
@@ -631,6 +631,7 @@ async def _reconnect():
     has no connection to lose: its delays are unchanged."""
     global _tls_connected_at
     _set_registered(False)
+    dropped = writer
     delays: list[float] = [2, 4, 8, 16, 32]
     if not R.USE_LOCAL_UDP:
         # Once per connection: if all the attempts fail, the next round has no
@@ -643,6 +644,17 @@ async def _reconnect():
             trace.event("sip", "reconnect", trace.NO_CALL, attempt=attempt, wait_ms=delay * 1000)
         _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
+        # Its REGISTER may still be unanswered: wait for it (do_register times out by itself).
+        while (writer and writer is not dropped and not writer.is_closing()
+               and any(cid.startswith("reg-") for cid in pending_responses)):
+            await asyncio.sleep(0.05)
+        if (not R.USE_LOCAL_UDP and registered and writer is not dropped
+                and writer and not writer.is_closing()):
+            # Someone registered again on a new connection meanwhile
+            # (hub.async_register_now): closing it would lose the answers still
+            # expected there. One that has dropped too is no reason to stop.
+            _LOGGER.info("SIP already reconnected and registered")
+            return True
         try:
             if R.USE_LOCAL_UDP:
                 # UDP: non serve riconnettersi, solo re-registrarsi
@@ -1291,7 +1303,7 @@ def _granted_expires(hdrs) -> int | None:
 
     for value in _split_contacts(hdrs):
         if (instance and instance in value) or (ours and ours in value):
-            m = re.search(r";\s*expires\s*=\s*(\d+)", value)
+            m = re.search(r";\s*expires\s*=\s*(\d+)", _after_name(value), re.I)
             if m and (granted := _number(m.group(1))) is not None:
                 return granted
     return _number(str(hdrs.get("expires", "")).strip())

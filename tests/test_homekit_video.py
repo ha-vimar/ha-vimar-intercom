@@ -726,7 +726,9 @@ def test_switch_source_compresses_replacement_gop_keeps_seq_nack_and_sends_sr(ri
     SSRC + monotonic SRTP seqs + pre-switch NACK cache, drop old-SSRC
     stragglers, and emit an immediate RTCP Sender Report."""
     dv, received, run, phone, ours, loop = rig
-    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    # Never due: the event loop reads the clock faked below, so a 60 s timer set at
+    # "200 s" would fire on a machine that has been up for 260 s, as a CI runner is.
+    monkeypatch.setattr(video, "SR_INTERVAL", 1e9)
     clock = [200.0]
 
     def at(t: float, fn, *args):
@@ -848,6 +850,8 @@ def test_switch_source_rejects_late_opening_sps_pps_and_preserves_srtp_uniquenes
         # Next live frame seq 13 (outgoing 3) flows normally.
         dv.on_live(panel(13, 11000, P2, marker=True, ssrc=0x2222))
 
+        # The Windows (proactor) transport sends its queue as the loop runs.
+        await asyncio.sleep(0.1)
         # Single persistent SRTPContext decrypts EVERY emitted RTP packet with
         # zero replay rejections and strictly unique outgoing sequence numbers.
         rx = SRTPContext(key_b64)

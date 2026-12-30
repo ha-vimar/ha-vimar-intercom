@@ -399,6 +399,77 @@ def test_porta_col_cloud_appena_caduto_si_riregistra_e_apre(monkeypatch):
     run(s(), 120)
 
 
+def _slow_register(peer, delay):
+    """The relay takes `delay` seconds to answer every REGISTER from now on."""
+    orig = peer._on_raw
+
+    def on_raw(raw):
+        if raw.startswith("REGISTER "):
+            asyncio.get_running_loop().call_later(delay, orig, raw)
+        else:
+            orig(raw)
+    peer._on_raw = on_raw
+
+
+def test_the_reconnect_leaves_a_connection_registered_meanwhile(monkeypatch, caplog):
+    """The cloud drops and async_register_now() registers again on a new connection:
+    the reader's reconnect, asleep meanwhile, must not close it."""
+    caplog.set_level("INFO")
+
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 10)
+            assert sip.reconnecting(), "still asleep: nothing to prove otherwise"
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert rig.peer.connections == before + 1 and sip.registered
+    run(s(), 60)
+    assert "SIP already reconnected and registered" in caplog.text
+
+
+def test_the_reconnect_waits_for_a_register_still_unanswered(monkeypatch, caplog):
+    """As above, but the relay is slow: the reconnect wakes up while that REGISTER is
+    still unanswered on the new connection."""
+    caplog.set_level("INFO")
+
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            _slow_register(rig.peer, 1.5)  # twice: the 401 first
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 20)
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert rig.peer.connections == before + 1 and sip.registered
+    run(s(), 60)
+    assert "SIP already reconnected and registered" in caplog.text
+
+
+def test_the_reconnect_goes_on_when_the_new_connection_dropped_too(monkeypatch, caplog):
+    """The connection opened meanwhile drops while the reconnect sleeps. Nobody reads it,
+    so `registered` is still true: the reconnect must not take it for a good one."""
+    caplog.set_level("INFO")
+
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 10)
+            rig.peer.drop()
+            await wait_until(lambda: sip.writer.is_closing(), 1)
+            assert sip.registered and sip.reconnecting()
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert rig.peer.connections == before + 2 and sip.registered
+    run(s(), 60)
+    assert "SIP already reconnected and registered" not in caplog.text
+
+
 def test_cloud_sordo_al_bye_squillo_e_risposta_mentre_il_bye_aspetta(monkeypatch):
     """Il cloud non risponde mai al nostro BYE (5 s di attesa). Intanto suonano e si
     risponde: lo stato torna «idle» subito, lo squillo suona, la risposta tiene, e la
@@ -527,9 +598,10 @@ def test_cloud_srtp_squillo_risposta_chiude_la_targa(monkeypatch, tmp_path):
             rig.peer.request("BYE", "ring-srtp", 2, "pnl", to_tag=my_tag)
             r = await rig.peer.wait_for(lambda m: m.code and m.cid == "ring-srtp" and "BYE" in m.h("cseq"), start=n)
             assert r.code == 200
-            await wait_until(lambda: rig.hub.status == "idle")
-            assert rig.events("call_ended") and media.audio_proto.remote_addr is None
-            assert media.video_proto.remote_addr is None and rig.hub._keyframe_task is None
+            # The status is idle before the media stops, call_ended comes after it.
+            await wait_until(lambda: rig.events("call_ended") and rig.hub._keyframe_task is None)
+            assert rig.hub.status == "idle" and media.audio_proto.remote_addr is None
+            assert media.video_proto.remote_addr is None
             await asyncio.sleep(0.3)
             st = rig.hub.stats
             assert rings_log(str(tmp_path))[0]["outcome"] == "answered"

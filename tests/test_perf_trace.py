@@ -119,9 +119,11 @@ class TestToggle:
         assert events[1]["meta"] == {"tls": 1}
         assert set(events[0]) == {"ts_mono_ms", "ts_wall", "call_seq", "session_id", "layer", "event", "meta"}
 
+    @pytest.mark.skipif(os.name == "nt", reason="no POSIX file modes")
     def test_the_file_is_the_owners_only(self, on):
         assert stat.S_IMODE(os.stat(on).st_mode) == 0o600
 
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege")
     def test_a_link_in_its_place_is_not_followed(self, files, tmp_path, caplog):
         toggle, out = files
         (tmp_path / "victim").write_text("x")
@@ -130,6 +132,7 @@ class TestToggle:
         assert trace.refresh() is False
         assert "not started" in caplog.text and (tmp_path / "victim").read_text() == "x"
 
+    @pytest.mark.skipif(os.name == "nt", reason="no FIFOs")
     def test_a_fifo_or_foreign_file_in_its_place_is_not_opened(self, files, monkeypatch, caplog):
         toggle, out = files
         os.mkfifo(out)
@@ -825,3 +828,23 @@ def test_sound_sent_before_the_encoder_listens_does_not_count(on, monkeypatch):
     assert names(events).count("audio.encoder_listens") == 1
     closed = events[-1]
     assert closed["event"] == "tap_closed" and closed["meta"] == {"filled": 0, "late": 0}
+
+
+def test_configure_does_not_look_for_the_temp_folder(monkeypatch):
+    """It runs on the event loop, and gettempdir() tries the folder by writing to it."""
+    monkeypatch.setattr(trace.tempfile, "gettempdir", lambda: pytest.fail("disk access in configure()"))
+    trace.configure(None)
+    assert trace.refresh() is False
+
+
+def test_the_events_go_to_the_temp_folder_by_default(monkeypatch, tmp_path):
+    monkeypatch.setattr(trace.tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / trace.TOGGLE_NAME).touch()
+    trace.configure(str(tmp_path / trace.TOGGLE_NAME))
+    try:
+        assert trace.refresh() is True and (tmp_path / trace.FILE_NAME).exists()
+        writer = trace._writer
+    finally:
+        trace.close()
+        trace.configure(None)
+    writer.join(5)

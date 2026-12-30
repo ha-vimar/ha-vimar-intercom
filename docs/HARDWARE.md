@@ -99,6 +99,16 @@ The same-VLAN captures do not replace an integration/plain-client test without
 Docker NAT, and they do not prove local support impossible under all settings.
 Sources and remaining questions: [tracking issue #179](https://github.com/ha-vimar/ha-vimar-intercom/issues/179).
 
+### TCP port 5092 (December 2026, one owner's report)
+
+Everything above was measured on port 5060. The owner of another 40517 (same SW
+`2.1.0203`) reports a second SIP server on the Tab, on **TCP 5092**, which identifies
+itself as `Flexisip`. His own client, not this integration, registers there and gets
+incoming rings with SRTP video, and the door opens with the usual `MESSAGE`. One ring
+also arrived with the Tab's internet access blocked, on a registration made before the
+block. Not tested: audio, outgoing views, and a restart while offline. The integration
+does not use this port yet ([#179](https://github.com/ha-vimar/ha-vimar-intercom/issues/179)).
+
 ### The door behind a gateway (40515, cloud, #186)
 
 On a larger 2FV2 building with a gateway between the apartments and several entrance

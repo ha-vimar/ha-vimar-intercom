@@ -399,54 +399,75 @@ def test_porta_col_cloud_appena_caduto_si_riregistra_e_apre(monkeypatch):
     run(s(), 120)
 
 
-def test_the_reconnect_leaves_the_connection_the_door_command_opened(monkeypatch):
-    """The cloud drops, the door command registers again on a new connection, and the
-    relay takes 3 s to answer: the reader's reconnect, asleep meanwhile, must not
-    close that connection and lose the answer."""
+def _slow_register(peer, delay):
+    """The relay takes `delay` seconds to answer every REGISTER from now on."""
+    orig = peer._on_raw
+
+    def on_raw(raw):
+        if raw.startswith("REGISTER "):
+            asyncio.get_running_loop().call_later(delay, orig, raw)
+        else:
+            orig(raw)
+    peer._on_raw = on_raw
+
+
+def test_the_reconnect_leaves_a_connection_registered_meanwhile(monkeypatch, caplog):
+    """The cloud drops and async_register_now() registers again on a new connection:
+    the reader's reconnect, asleep meanwhile, must not close it."""
+    caplog.set_level("INFO")
+
     async def s():
         async with Rig(monkeypatch, "tls") as rig:
             await rig.register()
-            peer, orig = rig.peer, rig.peer._on_raw
-
-            def on_raw(raw):
-                if raw.startswith("MESSAGE "):
-                    asyncio.get_running_loop().call_later(3, orig, raw)
-                else:
-                    orig(raw)
-            peer._on_raw = on_raw
-            before = peer.connections
-            peer.drop()
-            await wait_until(lambda: not sip.registered, 3)
-            ok, msg, _ = await asyncio.wait_for(rig.hub.async_door(target="55001"), 40)
-            assert ok, msg
-            assert peer.connections == before + 1
-            assert sip.registered and not sip.reconnecting()
-    run(s(), 60)
-
-
-def test_the_reconnect_leaves_a_register_the_door_command_still_waits_for(monkeypatch):
-    """As above, but the relay is slow on the REGISTER: the reconnect wakes up while the
-    door command's registration is still unanswered on its new connection."""
-    async def s():
-        async with Rig(monkeypatch, "tls") as rig:
-            await rig.register()
-            peer, orig = rig.peer, rig.peer._on_raw
-
-            def on_raw(raw):
-                if raw.startswith("REGISTER "):
-                    asyncio.get_running_loop().call_later(3, orig, raw)
-                else:
-                    orig(raw)
-            peer._on_raw = on_raw
-            before = peer.connections
-            peer.drop()
-            await wait_until(lambda: not sip.registered, 3)
-            ok, msg, _ = await asyncio.wait_for(rig.hub.async_door(target="55001"), 40)
-            assert ok, msg
-            assert peer.connections == before + 1
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 10)
+            assert sip.reconnecting(), "still asleep: nothing to prove otherwise"
             await wait_until(lambda: not sip.reconnecting(), 10)
-            assert sip.registered
+            assert rig.peer.connections == before + 1 and sip.registered
     run(s(), 60)
+    assert "SIP already reconnected and registered" in caplog.text
+
+
+def test_the_reconnect_waits_for_a_register_still_unanswered(monkeypatch, caplog):
+    """As above, but the relay is slow: the reconnect wakes up while that REGISTER is
+    still unanswered on the new connection."""
+    caplog.set_level("INFO")
+
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            _slow_register(rig.peer, 1.5)  # twice: the 401 first
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 20)
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert rig.peer.connections == before + 1 and sip.registered
+    run(s(), 60)
+    assert "SIP already reconnected and registered" in caplog.text
+
+
+def test_the_reconnect_goes_on_when_the_new_connection_dropped_too(monkeypatch, caplog):
+    """The connection opened meanwhile drops while the reconnect sleeps. Nobody reads it,
+    so `registered` is still true: the reconnect must not take it for a good one."""
+    caplog.set_level("INFO")
+
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            before = rig.peer.connections
+            rig.peer.drop()
+            await wait_until(sip.reconnecting, 3)
+            assert await asyncio.wait_for(rig.hub.async_register_now(), 10)
+            rig.peer.drop()
+            await wait_until(lambda: sip.writer.is_closing(), 1)
+            assert sip.registered and sip.reconnecting()
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert rig.peer.connections == before + 2 and sip.registered
+    run(s(), 60)
+    assert "SIP already reconnected and registered" not in caplog.text
 
 
 def test_cloud_sordo_al_bye_squillo_e_risposta_mentre_il_bye_aspetta(monkeypatch):

@@ -648,9 +648,11 @@ async def _reconnect():
         while (writer and writer is not dropped and not writer.is_closing()
                and any(cid.startswith("reg-") for cid in pending_responses)):
             await asyncio.sleep(0.05)
-        if not R.USE_LOCAL_UDP and registered and writer is not dropped:
-            # A door command registered again on a new connection meanwhile:
-            # closing it would lose the answer it waits for.
+        if (not R.USE_LOCAL_UDP and registered and writer is not dropped
+                and writer and not writer.is_closing()):
+            # Someone registered again on a new connection meanwhile
+            # (hub.async_register_now): closing it would lose the answers still
+            # expected there. One that has dropped too is no reason to stop.
             _LOGGER.info("SIP already reconnected and registered")
             return True
         try:

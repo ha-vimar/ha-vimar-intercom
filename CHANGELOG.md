@@ -6,6 +6,38 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.35] - 2026-12-30
+
+### Enhancements
+
+- Flush transcoded video frames immediately, kill RTP-only ffmpegs directly, drain post-stall Talk backlog, and speed up cloud reconnects ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Preserve opening Talk audio, show ring snapshots sooner and reduce duplicate image encoding ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- HomeKit: when the intercom refuses to open the gate, or the command can't be sent, the gate tile shows Jammed for a few seconds instead of going quietly back to unknown ([#236](https://github.com/ha-vimar/ha-vimar-intercom/pull/236)) ([#259](https://github.com/ha-vimar/ha-vimar-intercom/pull/259))
+- Apple Home: a ring nobody opens uses less CPU ([#260](https://github.com/ha-vimar/ha-vimar-intercom/pull/260))
+
+### Bug fixes
+
+- Improve HomeKit cloud startup latency, 15 fps frame rate, Talk responsiveness, and A/V sync ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Keep a single SPS across incoming-ring resolution switches and prewarm the 132 kbit/s cellular tier alongside 300 kbit/s ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Recover silent cloud calls, detect dead cloud TLS links faster, and avoid retrying a door command after uncertain delivery ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Keep HomeKit video and snapshots with the correct visitor across rapid calls and reconnects ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Restore HomeKit video after delayed answers and encoder failures, and honor cellular bitrate changes ([#257](https://github.com/ha-vimar/ha-vimar-intercom/pull/257))
+- Apple Home: when a visitor presses the bell twice, the open view moves to the second ring instead of staying frozen ([#260](https://github.com/ha-vimar/ha-vimar-intercom/pull/260))
+- Apple Home: two people talking to the street at the same time are both heard ([#260](https://github.com/ha-vimar/ha-vimar-intercom/pull/260))
+- Home Assistant's event loop is no longer blocked by removing a file when a ring clip is cancelled or an Apple Home view closes ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+- A cloud reconnect no longer closes a connection that has just been registered again ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+- Apple Home: over local UDP a door command that got no answer is not shown as jammed when its retry fails ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+- The registration time granted by the intercom is read correctly in any letter case ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+
+### Documentation
+
+- The 01415 gateway and TCP port 5092 of the 40517, as reported by users ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+
+### Other changes
+
+- Optional call tracing to find out why a view is slow or choppy, off by default ([#260](https://github.com/ha-vimar/ha-vimar-intercom/pull/260))
+- A test keeps file access out of the event loop, and more HomeKit, setup and media tests ([#262](https://github.com/ha-vimar/ha-vimar-intercom/pull/262))
+
 ## [1.0.34] - 2026-12-21
 
 > **⚠ Before you update**

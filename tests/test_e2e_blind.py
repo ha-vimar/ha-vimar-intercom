@@ -424,6 +424,31 @@ def test_the_reconnect_leaves_the_connection_the_door_command_opened(monkeypatch
     run(s(), 60)
 
 
+def test_the_reconnect_leaves_a_register_the_door_command_still_waits_for(monkeypatch):
+    """As above, but the relay is slow on the REGISTER: the reconnect wakes up while the
+    door command's registration is still unanswered on its new connection."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            peer, orig = rig.peer, rig.peer._on_raw
+
+            def on_raw(raw):
+                if raw.startswith("REGISTER "):
+                    asyncio.get_running_loop().call_later(3, orig, raw)
+                else:
+                    orig(raw)
+            peer._on_raw = on_raw
+            before = peer.connections
+            peer.drop()
+            await wait_until(lambda: not sip.registered, 3)
+            ok, msg, _ = await asyncio.wait_for(rig.hub.async_door(target="55001"), 40)
+            assert ok, msg
+            assert peer.connections == before + 1
+            await wait_until(lambda: not sip.reconnecting(), 10)
+            assert sip.registered
+    run(s(), 60)
+
+
 def test_cloud_sordo_al_bye_squillo_e_risposta_mentre_il_bye_aspetta(monkeypatch):
     """Il cloud non risponde mai al nostro BYE (5 s di attesa). Intanto suonano e si
     risponde: lo stato torna «idle» subito, lo squillo suona, la risposta tiene, e la

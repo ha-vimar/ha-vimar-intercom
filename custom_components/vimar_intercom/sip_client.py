@@ -644,6 +644,10 @@ async def _reconnect():
             trace.event("sip", "reconnect", trace.NO_CALL, attempt=attempt, wait_ms=delay * 1000)
         _LOGGER.warning("SIP reconnect attempt %d/%d in %gs...", attempt, len(delays), delay)
         await asyncio.sleep(delay)
+        # Its REGISTER may still be unanswered: wait for it (do_register times out by itself).
+        while (writer and writer is not dropped and not writer.is_closing()
+               and any(cid.startswith("reg-") for cid in pending_responses)):
+            await asyncio.sleep(0.05)
         if not R.USE_LOCAL_UDP and registered and writer is not dropped:
             # A door command registered again on a new connection meanwhile:
             # closing it would lose the answer it waits for.

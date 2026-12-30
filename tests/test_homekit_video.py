@@ -848,6 +848,8 @@ def test_switch_source_rejects_late_opening_sps_pps_and_preserves_srtp_uniquenes
         # Next live frame seq 13 (outgoing 3) flows normally.
         dv.on_live(panel(13, 11000, P2, marker=True, ssrc=0x2222))
 
+        # The Windows (proactor) transport sends its queue as the loop runs.
+        await asyncio.sleep(0.1)
         # Single persistent SRTPContext decrypts EVERY emitted RTP packet with
         # zero replay rejections and strictly unique outgoing sequence numbers.
         rx = SRTPContext(key_b64)

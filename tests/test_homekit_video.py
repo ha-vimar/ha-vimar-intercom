@@ -726,7 +726,9 @@ def test_switch_source_compresses_replacement_gop_keeps_seq_nack_and_sends_sr(ri
     SSRC + monotonic SRTP seqs + pre-switch NACK cache, drop old-SSRC
     stragglers, and emit an immediate RTCP Sender Report."""
     dv, received, run, phone, ours, loop = rig
-    monkeypatch.setattr(video, "SR_INTERVAL", 60.0)
+    # Never due: the event loop reads the clock faked below, so a 60 s timer set at
+    # "200 s" would fire on a machine that has been up for 260 s, as a CI runner is.
+    monkeypatch.setattr(video, "SR_INTERVAL", 1e9)
     clock = [200.0]
 
     def at(t: float, fn, *args):

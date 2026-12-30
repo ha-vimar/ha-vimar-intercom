@@ -1346,6 +1346,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # On cloud TLS, join an in-flight coalesced reconnect (e.g. scheduled
         # by _fail_tls_writer) instead of competing with a parallel REGISTER.
         _LOGGER.warning("Door command failed (%s %s), retrying after re-register...", msg, code)
+        # Local UDP: the first copy got no answer, so it may have reached the door
+        # even if the retry is refused or never leaves. Not a certain failure (#259).
+        unanswered = msg == DOOR_TIMEOUT
         try:
             reg_ok = await sip.do_register() if R.USE_LOCAL_UDP else await self._register_or_join_reconnect()
             if reg_ok:
@@ -1358,15 +1361,18 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                     _LOGGER.info("Door open OK on retry: %s", code2)
                     self._opened_during_ring(ring)
                     return ok2, msg2, code2
-                self._touch()
                 _LOGGER.error("Door retry also failed: %s %s", msg2, code2)
+                if unanswered:
+                    msg2, code2 = DOOR_TIMEOUT, None
+                    self.stats["last_door_result"], self.stats["last_door_code"] = msg2, code2
+                self._touch()
                 return ok2, msg2, code2
             else:
                 _LOGGER.error("Re-registration failed, cannot retry door")
-                return False, DOOR_NOT_REGISTERED, None
+                return False, DOOR_TIMEOUT if unanswered else DOOR_NOT_REGISTERED, None
         except Exception as e:
             _LOGGER.error("Door retry error: %s", e)
-            return False, DOOR_SEND_FAILED, None
+            return False, DOOR_TIMEOUT if unanswered else DOOR_SEND_FAILED, None
 
     def _opened_during_ring(self, ring: str | None) -> None:
         """The door opened during `ring` (None: no ring was up): the ring log says

@@ -778,3 +778,33 @@ def test_cancelling_record_kills_ffmpeg_removes_tap_and_unlinks_part(monkeypatch
     assert clip.killed and clip.stdin.closed
     assert media.pcm_taps == []
     assert not (tmp_path / "cancelled.mp4.part").exists()
+
+
+def test_a_cancelled_clip_removes_its_part_off_the_event_loop(monkeypatch, tmp_path):
+    """File I/O on the event loop is blocking: the .part goes in the executor."""
+    import threading
+
+    proc = _Proc()
+    _spawner(monkeypatch, proc)
+    part, removed_in = str(tmp_path / "clip.mp4") + ".part", []
+    real_unlink = fg.os.unlink
+
+    def unlink(path, *a, **k):
+        if str(path) == part:
+            removed_in.append(threading.current_thread())
+        return real_unlink(path, *a, **k)
+
+    async def run():
+        q: asyncio.Queue = asyncio.Queue()
+        task = asyncio.create_task(fg._record(q, (SPS, PPS), str(tmp_path / "clip.mp4"), 5.0, lambda _p: None))
+        await asyncio.sleep(0.05)
+        with open(part, "wb") as f:
+            f.write(b"half a clip")
+        monkeypatch.setattr(fg.os, "unlink", unlink)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert removed_in and threading.main_thread() not in removed_in
+    assert not (tmp_path / "clip.mp4.part").exists()

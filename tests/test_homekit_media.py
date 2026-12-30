@@ -851,3 +851,26 @@ def test_a_second_call_is_heard_even_on_the_same_ssrc(monkeypatch):
     assert tap.late_dropped == 0 and len(_stamps(tap, voice_only=True)) == 40
     stamps = [ts for _at, ts in _stamps(tap)]
     assert all(hkm._signed32(b - a) > 0 for a, b in zip(stamps, stamps[1:], strict=False)), "never back in time"
+
+
+def test_a_closed_tap_removes_its_sdp_off_the_event_loop(monkeypatch):
+    """A view closes on the event loop, where file I/O is blocking."""
+    import threading
+
+    removed_in = []
+    real = hkm._unlink
+
+    def unlink(path):
+        removed_in.append(threading.current_thread())
+        real(path)
+
+    monkeypatch.setattr(hkm, "_unlink", unlink)
+
+    async def run():
+        tap = await asyncio.get_running_loop().run_in_executor(None, hkm.AudioTap)
+        tap.close()
+        return tap.sdp_path
+
+    path = asyncio.run(run())  # asyncio.run() waits for the executor
+    assert len(removed_in) == 1 and removed_in[0] is not threading.main_thread()
+    assert not os.path.exists(path)

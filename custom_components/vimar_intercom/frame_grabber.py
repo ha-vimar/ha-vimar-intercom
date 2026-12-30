@@ -236,8 +236,9 @@ async def _record(q: asyncio.Queue, ps, path: str, max_s: float, on_done) -> Non
                     proc.kill()
                 with contextlib.suppress(Exception):
                     await proc.wait()
+            # In the executor: file I/O on the event loop is blocking.
             with contextlib.suppress(OSError):
-                os.unlink(part)
+                await loop.run_in_executor(None, os.unlink, part)
     with contextlib.suppress(Exception):
         proc.stdin.close()  # EOF: ffmpeg scrive il moov ed esce
     try:

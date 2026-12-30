@@ -26,7 +26,7 @@ from . import frame_grabber, ring_log
 from . import media_handler as media
 from . import perf_trace as trace
 from . import runtime as R
-from .homekit_audio import _MASK32, _signed32, free_udp_port, port_bound, write_sdp
+from .homekit_audio import _MASK32, _signed32, _unlink, free_udp_port, port_bound, write_sdp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -555,7 +555,11 @@ class AudioTap:
         # What the relay cost this view: silence put in for lost audio, late packets dropped.
         _LOGGER.debug("HomeKit audio: %d silence packets filled, %d late packets dropped",
                       self.filled, self.late_dropped)
+        # A view closes on the event loop, where file I/O is blocking: the file
+        # goes in the executor. Without a loop there is nothing to block.
         try:
-            os.unlink(self.sdp_path)
-        except OSError:
-            pass
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _unlink(self.sdp_path)
+        else:
+            loop.run_in_executor(None, _unlink, self.sdp_path)

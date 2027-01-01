@@ -6,6 +6,17 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.37] - 2027-01-01
+
+### Enhancements
+
+- `find_sga`: when nothing is found, the result lists the addresses the search could not rule out and says what to try ([#272](https://github.com/ha-vimar/ha-vimar-intercom/pull/272))
+
+### Bug fixes
+
+- Keep an answered HomeKit doorbell call alive across iOS notification-to-Home view handoffs instead of hanging up mid-transition ([#267](https://github.com/ha-vimar/ha-vimar-intercom/pull/267))
+- Wait briefly after a recent cloud call and retry a cloud entrance-panel INVITE that stalls in 180 Ringing ([#267](https://github.com/ha-vimar/ha-vimar-intercom/pull/267))
+
 ## [1.0.36] - 2027-01-01
 
 ### Bug fixes

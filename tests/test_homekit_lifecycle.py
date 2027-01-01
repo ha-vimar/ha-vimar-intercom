@@ -93,6 +93,8 @@ def acc(monkeypatch):
     a._answering, a._transcoder_lock = False, asyncio.Lock()
     a._call_gen, a._closed = 0, False
     a.sessions = {}
+    # pyhap 6.0 reads these two: neither option is on.
+    a._global_operating_mode, a.support_talkback = None, False
     a.set_streaming_available = lambda _idx: None
     a.sinks = sinks
     return a, procs, gate
@@ -1132,6 +1134,8 @@ def _driver(**callbacks):
     d.accessory = None                              # pyhap 5.2 reads these three
     d._failed_pairing_attempts = 0
     d._pairing_lockout_until = 0.0
+    d._direct_connections = {}                      # and 6.0 these two
+    d._connection_generation = 0
     d._pair_failures = 0
     d._on_pairing_change = callbacks.get("changed", lambda _p: None)
     d._on_pair_failures = callbacks.get("failures")
@@ -1262,7 +1266,7 @@ def test_pair_setup_goes_from_m1_to_m4_and_wrong_codes_are_counted():
     assert reply[T.SEQUENCE_NUM] == b"\x04" and T.ERROR_CODE not in reply
     assert reply[T.PASSWORD_PROOF] == proof, "the accessory knows the code too"
     # What M5 reads next.
-    assert d.srp_verifier.get_session_key() == int.from_bytes(key, "big")
+    assert d.srp_verifier.K == int.from_bytes(key, "big")
     assert d._pair_failures == 0, "the right code resets the count"
 
 

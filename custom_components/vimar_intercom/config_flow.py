@@ -39,6 +39,13 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+def _secret_field() -> selector.TextSelector:
+    """A form field hidden while typing: the SIP password, and the pairing QR
+    text that carries it."""
+    return selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+
+
 # ─── Chiavi config entry ─────────────────────────────────────────────────────
 KEY_SIP_USER      = "sip_user"
 KEY_SIP_PASSWORD  = "sip_password"
@@ -668,7 +675,7 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="qr",
             data_schema=vol.Schema({
-                vol.Required("qr_text"): str,
+                vol.Required("qr_text"): _secret_field(),
             }),
             errors=errors,
             description_placeholders={
@@ -715,7 +722,7 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="manual",
             data_schema=vol.Schema({
                 vol.Required("sip_user"):     str,
-                vol.Required("sip_password"): str,
+                vol.Required("sip_password"): _secret_field(),
                 # Il dominio annunciato dal Tab, se è un nome (il dominio cloud del
                 # 40507); un IP (40515) è solo il dominio locale, non quello dell'account.
                 vol.Required("sip_domain", **_default(
@@ -908,7 +915,7 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=vol.Schema({vol.Required("qr_text"): str}),
+            data_schema=vol.Schema({vol.Required("qr_text"): _secret_field()}),
             errors=errors,
             description_placeholders={"error_detail": self._qr_error or ""},
         )

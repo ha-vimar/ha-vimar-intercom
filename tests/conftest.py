@@ -119,6 +119,13 @@ async def _get_translations(hass, language, category, integrations=None, config_
     return out
 
 
+class _TextSelector:
+    """Keeps its config, so a test can see which fields are hidden while typing."""
+
+    def __init__(self, config=None):
+        self.config = config or {}
+
+
 def _stub_ha() -> None:
     if "homeassistant" in sys.modules and not getattr(sys.modules["homeassistant"], "_is_stub", False):
         return  # HA vero installato
@@ -154,7 +161,9 @@ def _stub_ha() -> None:
     # al momento di costruire lo schema, non solo all'import.
     sel = _mod("homeassistant.helpers.selector",
                SelectSelector=_Any, SelectSelectorConfig=_Any, SelectSelectorMode=_Any(),
-               FileSelector=_Any, FileSelectorConfig=_Any)
+               FileSelector=_Any, FileSelectorConfig=_Any,
+               TextSelector=_TextSelector, TextSelectorConfig=dict,
+               TextSelectorType=types.SimpleNamespace(PASSWORD="password"))
     ha.helpers.selector = sel
     ha.helpers.translation.async_get_translations = _get_translations
     ha.components.file_upload.process_uploaded_file = None

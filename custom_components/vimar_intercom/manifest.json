@@ -19,6 +19,7 @@
   "issue_tracker": "https://github.com/ha-vimar/ha-vimar-intercom/issues",
   "requirements": [
     "base36>=0.1.1",
+    "dnspython>=2.0.0",
     "HAP-python>=5.0.0",
     "pycryptodome>=3.19.0",
     "PyQRCode>=1.2.1"

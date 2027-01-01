@@ -389,7 +389,7 @@ def _resolve_sip_targets(proxy: str, default_port: int) -> list[tuple[str, int]]
     poi fallback noti, poi il proxy stesso."""
     targets: list[tuple[str, int]] = []
     try:
-        import dns.resolver  # dnspython (presente in HA)
+        import dns.resolver  # dnspython, in the manifest requirements
         ans = dns.resolver.resolve(f"_sips._tcp.{proxy}", "SRV")
         recs = sorted(ans, key=lambda r: (r.priority, -r.weight))
         for r in recs:

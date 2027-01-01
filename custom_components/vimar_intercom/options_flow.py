@@ -48,6 +48,7 @@ from .config_flow import (
     KEY_SNAP_DIR,
     KEY_USE_LOCAL_UDP,
     KEY_VIEW_KA,
+    KEY_VM_PREFIX,
     KEY_VOICE_ANSWER,
     _test_sip_registration,
 )
@@ -1022,6 +1023,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     # l'import non lo tocca.
                     KEY_INTERNAL_PANEL_TARGET: current.get(KEY_INTERNAL_PANEL_TARGET, ""),
                     KEY_DOOR_TARGET:    new_door,
+                    KEY_VM_PREFIX:      (rubrica_import.vm_prefix(result.get("system") or {})
+                                         or current.get(KEY_VM_PREFIX) or ""),
                 },
             )
 

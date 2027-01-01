@@ -206,6 +206,9 @@ class PlantMessages:
         if "rubrica_ver" in pairs:
             self._update_rubrica_ver(pairs["rubrica_ver"])
 
+        if "vm_ver" in pairs or "vm_level" in pairs:
+            self.mailbox_status()
+
         _LOGGER.info(
             "GET_INIT_STATUS_REPLY: voicemail=%s dnd=%s vm_level=%s rubrica_ver=%s",
             st.get("voicemail"), st.get("dnd"), st.get("vm_level"), st.get("rubrica_ver"),
@@ -282,6 +285,7 @@ class PlantMessages:
         self.stats["new_videomessage"] = is_new
         self.stats["last_videomessage"] = raw[:120]
         _LOGGER.info("Videomessaggio: change=%s extra=%s", change, extra)
+        self.mailbox_changed()
         self._fire_event(
             C.EVENT_VIDEOMESSAGE, {"change": change, "extra": extra, "full": raw[:120]}
         )

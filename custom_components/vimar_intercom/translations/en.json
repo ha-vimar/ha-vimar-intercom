@@ -611,6 +611,20 @@
             "name": "Total"
           }
         }
+      },
+      "video_messages": {
+        "name": "Video messages",
+        "state_attributes": {
+          "messages": {
+            "name": "Messages"
+          },
+          "total": {
+            "name": "Total"
+          },
+          "full": {
+            "name": "Mailbox full"
+          }
+        }
       }
     },
     "switch": {
@@ -821,6 +835,40 @@
         "sip_timeout": {
           "name": "SIP timeout per probe",
           "description": "How long to wait for each probe's SIP answer (200/202/404) before moving on. Over the cloud the relay may answer 202 (accepted, not delivered) only after ~15 s, so use 20."
+        }
+      }
+    },
+    "play_videomessage": {
+      "name": "Play video message",
+      "description": "Opens a video message from the intercom's voicemail like a call: it shows in the camera and in the card, and closes by itself at the end. A ring interrupts it.",
+      "fields": {
+        "id": {
+          "name": "Message ID",
+          "description": "The id in the Video messages sensor. Empty: the newest one not seen yet."
+        }
+      }
+    },
+    "mark_videomessage_read": {
+      "name": "Mark video message as seen",
+      "description": "Asks the Tab to mark a video message as seen, for the whole house. Experimental: the command comes from the VIEW app and has not been confirmed on a real system yet.",
+      "fields": {
+        "id": {
+          "name": "Message ID",
+          "description": "The id in the Video messages sensor."
+        }
+      }
+    },
+    "delete_videomessage": {
+      "name": "Delete video message",
+      "description": "Asks the Tab to delete one video message, or all of them, for the whole house. It cannot be undone. Experimental: the command comes from the VIEW app and has not been confirmed on a real system yet.",
+      "fields": {
+        "id": {
+          "name": "Message ID",
+          "description": "The id in the Video messages sensor."
+        },
+        "all": {
+          "name": "All messages",
+          "description": "Instead of the id: empties the whole mailbox."
         }
       }
     }

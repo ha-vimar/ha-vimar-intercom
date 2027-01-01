@@ -38,6 +38,7 @@
 | Last command | `sensor` | `last_command` | Outcome of the last `send_command` |
 | Last message received | `sensor` | `last_message_in` | Last system SIP MESSAGE (`Panda: blue`) from the intercom; other messages are ignored |
 | Voicemail storage | `sensor` | `vm_level` | Video message storage used/total, from `GET_INIT_STATUS` |
+| Video messages | `sensor` | `video_messages` | Video messages not seen yet; unknown until the list has been read. Attributes: `messages` (newest first: `id`, `time`, `caller`, `read`, and `duration` on Tabs that store it), `total`, `full`. Read at start and when the Tab announces a change. `messages` is not recorded; every Home Assistant user can read it |
 | Phonebook version | `sensor` | `rubrica_ver` | Version of the Tab's phonebook (attribute `vm_ver`): when it changes, import the actuators again |
 | Last missed call | `sensor` | `last_missed_call` | Name (or SIP id) of the last missed call the Tab announced, kept across restarts (attributes: `sip_id`, `ts`, total) |
 
@@ -70,6 +71,9 @@ listed in these pages. The plant's well-known addresses are named in the same la
 | `vimar_intercom.fetch_local` | HTTP Digest GET against the Tab's local interface (home mode). Admins and automations only | `path`, `save_as`, `host`, `scheme` |
 | `vimar_intercom.find_sga` | Finds the PICG by probing a range of addresses ([#14](https://github.com/ha-vimar/ha-vimar-intercom/issues/14)). Admins and automations only | `start`, `end`, `targets`, `probe`, `delay`, `reply_wait`, `sip_timeout`, `apply`, `apply_sga` |
 | `vimar_intercom.simulate_ring` | Test ring (admin): a whole ring without the panel and with no SIP traffic. The state goes to ringing (card, sensors), the doorbell event and the start webhook fire, and after `duration` seconds it ends like an unanswered ring (end webhook). It cannot be answered, the away message ignores it, a real ring replaces it, and it stays out of the ring log | `duration` (1 to 90 s, default 20) |
+| `vimar_intercom.play_videomessage` | Opens a video message like a call, in the camera and in the card, and hangs up when it is over. A ring interrupts it. Without `id`: the newest not seen yet. Response: `ok`, `result` (`busy`, `not_found`, `not_playable`, `list_unavailable` or the call's outcome). Away from the LAN it needs a phonebook imported with this version or later ([#55](https://github.com/ha-vimar/ha-vimar-intercom/issues/55)) | `id` |
+| `vimar_intercom.mark_videomessage_read` | Experimental, never confirmed on a real plant: asks the Tab to mark a message as seen, for the whole house. The sensor changes when the Tab's own list does | `id` |
+| `vimar_intercom.delete_videomessage` | Experimental, never confirmed on a real plant: asks the Tab to delete one message, or all of them with `all: true`. It cannot be undone. Admins and automations only | `id` or `all` |
 
 Example (Developer tools → Actions):
 

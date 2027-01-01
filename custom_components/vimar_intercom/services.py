@@ -8,7 +8,7 @@ import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.helpers.service import async_register_admin_service
 
-from . import runtime, validate
+from . import mailbox, runtime, validate
 from .const import DOMAIN
 from .views import _entry_data
 
@@ -24,9 +24,13 @@ SERVICE_OPEN_DOOR = "open_door"
 SERVICE_FETCH_LOCAL = "fetch_local"
 SERVICE_SIMULATE_RING = "simulate_ring"
 SERVICE_FIND_SGA = "find_sga"
+SERVICE_PLAY_VIDEOMESSAGE = "play_videomessage"
+SERVICE_MARK_VIDEOMESSAGE_READ = "mark_videomessage_read"
+SERVICE_DELETE_VIDEOMESSAGE = "delete_videomessage"
 # All of them, for the unload: a new service goes here and in _register_services.
 SERVICES = (SERVICE_SEND_COMMAND, SERVICE_CALL, SERVICE_ANSWER, SERVICE_DECLINE, SERVICE_HANGUP,
-            SERVICE_OPEN_DOOR, SERVICE_FETCH_LOCAL, SERVICE_SIMULATE_RING, SERVICE_FIND_SGA)
+            SERVICE_OPEN_DOOR, SERVICE_FETCH_LOCAL, SERVICE_SIMULATE_RING, SERVICE_FIND_SGA,
+            SERVICE_PLAY_VIDEOMESSAGE, SERVICE_MARK_VIDEOMESSAGE_READ, SERVICE_DELETE_VIDEOMESSAGE)
 
 
 def _sip_id(value) -> str:
@@ -77,6 +81,13 @@ OPEN_DOOR_SCHEMA = vol.Schema({
     vol.Optional("command"): vol.All(cv.string, vol.Match(r"^OPEN(_[A-Z0-9_]{1,16})?\Z")),
 })
 
+PLAY_VIDEOMESSAGE_SCHEMA = vol.Schema({vol.Optional("id"): cv.string})
+MARK_VIDEOMESSAGE_READ_SCHEMA = vol.Schema({vol.Required("id"): cv.string})
+# One message, or `all: true` in so many words: never the whole mailbox by omission.
+DELETE_VIDEOMESSAGE_SCHEMA = vol.Schema(vol.Any(
+    {vol.Required("id"): cv.string, vol.Optional("all"): vol.All(cv.boolean, False)},
+    {vol.Required("all"): vol.All(cv.boolean, True)},
+))
 
 
 def _unregister_services(hass: HomeAssistant) -> None:
@@ -233,6 +244,18 @@ def _register_services(hass: HomeAssistant) -> None:
             target=call.data.get("target"), command=call.data.get("command"))
         return {"ok": ok, "result": result, "code": code}
 
+    async def _svc_play_videomessage(call: ServiceCall):
+        ok, msg = await _entry_data(hass)["hub"].async_play_video_message(call.data.get("id"))
+        return {"ok": ok, "result": msg}
+
+    async def _svc_mark_videomessage_read(call: ServiceCall):
+        ok, msg = await _entry_data(hass)["hub"].async_mark_video_message(mailbox.READ, call.data["id"])
+        return {"ok": ok, "result": msg}
+
+    async def _svc_delete_videomessage(call: ServiceCall):
+        ok, msg = await _entry_data(hass)["hub"].async_mark_video_message(mailbox.DELETED, call.data.get("id"))
+        return {"ok": ok, "result": msg}
+
     async_register_admin_service(
         hass, DOMAIN, SERVICE_SEND_COMMAND, _svc_send_command,
         schema=SEND_COMMAND_SCHEMA, supports_response=SupportsResponse.OPTIONAL)
@@ -260,3 +283,13 @@ def _register_services(hass: HomeAssistant) -> None:
     async_register_admin_service(
         hass, DOMAIN, SERVICE_FIND_SGA, _svc_find_sga,
         schema=FIND_SGA_SCHEMA, supports_response=SupportsResponse.OPTIONAL)
+    hass.services.async_register(
+        DOMAIN, SERVICE_PLAY_VIDEOMESSAGE, _svc_play_videomessage,
+        schema=PLAY_VIDEOMESSAGE_SCHEMA, supports_response=SupportsResponse.OPTIONAL)
+    hass.services.async_register(
+        DOMAIN, SERVICE_MARK_VIDEOMESSAGE_READ, _svc_mark_videomessage_read,
+        schema=MARK_VIDEOMESSAGE_READ_SCHEMA, supports_response=SupportsResponse.OPTIONAL)
+    # Admin only: a deleted message is gone for the whole house.
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_DELETE_VIDEOMESSAGE, _svc_delete_videomessage,
+        schema=DELETE_VIDEOMESSAGE_SCHEMA, supports_response=SupportsResponse.OPTIONAL)

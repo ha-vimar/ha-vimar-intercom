@@ -87,6 +87,14 @@ class FakeHub:
         self.calls.append(("simulate_ring", duration))
         return True
 
+    async def async_play_video_message(self, message_id=None):
+        self.calls.append(("play", message_id))
+        return True, "playing"
+
+    async def async_mark_video_message(self, action, message_id):
+        self.calls.append((action, message_id))
+        return True, "ok"
+
     async def async_find_picg(self, targets, **kw):
         self.calls.append(("find_picg", targets, kw))
         return dict(self.picg_result)
@@ -253,7 +261,8 @@ def test_setup_wires_the_hub_views_services_card_and_platforms(init, tmp_path):
     names = {n for _, n in hass.services.handlers}
     assert names == set(init.SERVICES)  # what the unload removes
     # Anything that sends arbitrary messages or carries the SIP password is admin only.
-    assert hass.services.admin == {"send_command", "fetch_local", "simulate_ring", "find_sga"}
+    assert hass.services.admin == {"send_command", "fetch_local", "simulate_ring", "find_sga",
+                                   "delete_videomessage"}
 
 
 def test_a_second_setup_registers_the_card_and_services_once(init, tmp_path):
@@ -603,7 +612,7 @@ def test_unloading_the_last_entry_closes_clients_and_removes_services(init, tmp_
     assert asyncio.run(init.async_unload_entry(hass, FakeEntry())) is True
     assert ws.closed and hub.stopped and stopped == ["sender", True]
     assert hass.data[init.DOMAIN] == {} and hass.services.handlers == {}
-    assert len(hass.services.removed) == 9
+    assert len(hass.services.removed) == 12
 
 
 def test_the_registration_repair_follows_the_hub_and_goes_with_the_entry(init, tmp_path, monkeypatch):
@@ -779,6 +788,14 @@ def test_call_services_reach_the_hub_and_report_the_outcome(svc):
                                  ("door", "55003", "OPEN")]
     assert svc.run("simulate_ring", duration=5.0) == {"ok": True, "result": "Squillo di prova"}
     assert svc.hub.rings == 1 and svc.hub.calls[-1] == ("simulate_ring", 5.0)
+
+
+def test_the_video_message_services_reach_the_hub(svc):
+    assert svc.run("play_videomessage") == {"ok": True, "result": "playing"}
+    assert svc.run("mark_videomessage_read", id="2") == {"ok": True, "result": "ok"}
+    svc.run("delete_videomessage", id="2")
+    svc.run("delete_videomessage", all=True)
+    assert svc.hub.calls == [("play", None), ("READ", "2"), ("DELETED", "2"), ("DELETED", None)]
 
 
 def test_the_sip_id_validator_accepts_numbers_and_rejects_the_rest(init):

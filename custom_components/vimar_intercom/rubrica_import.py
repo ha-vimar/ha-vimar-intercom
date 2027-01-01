@@ -142,6 +142,13 @@ def _as_gid(val) -> str | None:
     return str(n) if n > 0 else None
 
 
+def vm_prefix(system: dict) -> str | None:
+    """SYSTEM.VM_PREFIX: what comes before a video message's number in the extension
+    that plays it (#55). None when missing or not a plain number."""
+    value = str(system.get("VM_PREFIX") or "").strip()
+    return value if value.isascii() and value.isdigit() and len(value) <= 10 else None
+
+
 def extract_camera_target(con: sqlite3.Connection, gid: str) -> str | None:
     """La targa video da chiamare per accendere la camera (issue #3).
 

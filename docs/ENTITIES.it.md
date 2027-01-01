@@ -38,6 +38,7 @@
 | Ultimo comando | `sensor` | `last_command` | esito ultimo `send_command` |
 | Ultimo messaggio ricevuto | `sensor` | `last_message_in` | ultimo SIP MESSAGE di sistema (`Panda: blue`) dal citofono; gli altri vengono ignorati |
 | Spazio segreteria | `sensor` | `vm_level` | spazio dei videomessaggi usato/totale, da `GET_INIT_STATUS` |
+| Videomessaggi | `sensor` | `video_messages` | Videomessaggi non ancora visti; sconosciuto finché l'elenco non è stato letto. Attributi: `messages` (dal più recente: `id`, `time`, `caller`, `read`, e `duration` sui Tab che la salvano), `total`, `full`. Letto all'avvio e quando il Tab annuncia un cambio. `messages` non finisce nello storico; lo può leggere ogni utente di Home Assistant |
 | Versione rubrica | `sensor` | `rubrica_ver` | versione della rubrica del Tab (attr `vm_ver`): quando cambia, reimportare gli attuatori |
 | Ultima chiamata persa | `sensor` | `last_missed_call` | nome (o id SIP) dell'ultima chiamata persa annunciata dal Tab, resta dopo un riavvio (attr: `sip_id`, `ts`, totale) |
 
@@ -70,6 +71,9 @@ lingua, nello stato di *Ultimo chiamante* e negli attributi chiamante/targa: *Ta
 | `vimar_intercom.fetch_local` | GET HTTP Digest verso l'interfaccia locale del Tab (home mode). Solo amministratori e automazioni | `path`, `save_as`, `host`, `scheme` |
 | `vimar_intercom.find_sga` | Cerca il PICG interrogando una serie di indirizzi ([#14](https://github.com/ha-vimar/ha-vimar-intercom/issues/14)). Solo amministratori e automazioni | `start`, `end`, `targets`, `probe`, `delay`, `reply_wait`, `sip_timeout`, `apply`, `apply_sga` |
 | `vimar_intercom.simulate_ring` | Squillo di prova (admin): uno squillo completo senza la targa e senza traffico SIP. Lo stato passa a squilla (card, sensori), partono l'evento campanello e il webhook di inizio, e dopo `duration` secondi finisce come uno squillo senza risposta (webhook di fine). Non si può rispondere, il messaggio di assenza lo ignora, uno squillo vero lo sostituisce e non finisce nel registro squilli | `duration` (da 1 a 90 s, predefinito 20) |
+| `vimar_intercom.play_videomessage` | Apre un videomessaggio come una chiamata, nella camera e nella card, e riaggancia quando è finito. Uno squillo lo interrompe. Senza `id`: il più recente non ancora visto. Risposta: `ok`, `result` (`busy`, `not_found`, `not_playable`, `list_unavailable` o l'esito della chiamata). Fuori dalla LAN serve una rubrica importata con questa versione o una successiva ([#55](https://github.com/ha-vimar/ha-vimar-intercom/issues/55)) | `id` |
+| `vimar_intercom.mark_videomessage_read` | Sperimentale, mai confermato su un impianto vero: chiede al Tab di segnare un messaggio come visto, per tutta la casa. Il sensore cambia quando cambia l'elenco del Tab | `id` |
+| `vimar_intercom.delete_videomessage` | Sperimentale, mai confermato su un impianto vero: chiede al Tab di cancellare un messaggio, o tutti con `all: true`. Non si può annullare. Solo amministratori e automazioni | `id` o `all` |
 
 Esempio (Strumenti per sviluppatori → Azioni):
 

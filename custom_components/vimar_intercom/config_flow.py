@@ -70,6 +70,7 @@ KEY_PICG_TARGET    = "picg_target"
 KEY_CAMERA_TARGET  = "camera_target"
 KEY_INTERNAL_PANEL_TARGET = "internal_panel_target"
 KEY_DOOR_TARGET    = "door_target"
+KEY_VM_PREFIX      = "vm_prefix"   # from the phonebook import only (#55)
 KEY_DOOR_OPEN_CURRENT = "door_open_current"
 KEY_AWAY_FILE      = "away_message_file"
 KEY_AWAY_TEXT      = "away_message_text"

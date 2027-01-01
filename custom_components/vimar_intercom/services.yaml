@@ -207,3 +207,42 @@ find_sga:
       default: false
       selector:
         boolean:
+
+play_videomessage:
+  name: Riproduci videomessaggio
+  description: >-
+    Apre un videomessaggio della segreteria come una chiamata: si vede nella
+    camera e nella card. Senza id, il più recente non ancora visto.
+  fields:
+    id:
+      name: Id del messaggio
+      example: "12"
+      selector:
+        text:
+
+mark_videomessage_read:
+  name: Segna videomessaggio come visto
+  description: Chiede al Tab di segnare come visto un videomessaggio.
+  fields:
+    id:
+      name: Id del messaggio
+      required: true
+      example: "12"
+      selector:
+        text:
+
+delete_videomessage:
+  name: Cancella videomessaggio
+  description: >-
+    Chiede al Tab di cancellare un videomessaggio, o tutti. Non si torna
+    indietro. Serve l'id oppure «tutti».
+  fields:
+    id:
+      name: Id del messaggio
+      example: "12"
+      selector:
+        text:
+    all:
+      name: Tutti
+      selector:
+        boolean:

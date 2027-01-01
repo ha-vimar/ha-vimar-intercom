@@ -21,6 +21,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from . import plant_state as S
 from .const import DOMAIN
 from .device import device_info, legacy_entity_id
+from .mailbox import used_and_capacity
 from .plant_messages import sip_id_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +43,26 @@ class VimarSensorDescription(SensorEntityDescription):
     restore_fn: Callable[[Any, dict], None] | None = None
     # Attributes kept out of the recorder (large or changing often).
     unrecorded_attrs: frozenset[str] = frozenset()
+
+
+def _unread_video_messages(hub) -> int | None:
+    """None (unknown) until the list has been read."""
+    messages = hub.video_messages
+    return None if messages is None else sum(not m.read for m in messages)
+
+
+def _video_messages_attrs(hub) -> dict:
+    messages = hub.video_messages
+    level = used_and_capacity(hub.stats.get("vm_level"))
+    return {
+        "messages": [] if messages is None else [
+            {"id": m.id, "time": m.time.isoformat() if m.time else None, "caller": sip_id_name(m.caller),
+             "read": m.read, "duration": m.duration}
+            for m in messages
+        ],
+        "total": None if messages is None else len(messages),
+        "full": level[0] >= level[1] if level and level[1] else None,
+    }
 
 
 def _status_attrs(hub) -> dict:
@@ -201,6 +222,14 @@ SENSORS: tuple[VimarSensorDescription, ...] = (
         attrs_fn=lambda hub: {
             "nota": "video_message_storage",
         },
+    ),
+    VimarSensorDescription(
+        key="video_messages",
+        object_id="intercom_videomessaggi",
+        icon="mdi:message-video",
+        value_fn=_unread_video_messages,
+        attrs_fn=_video_messages_attrs,
+        unrecorded_attrs=frozenset({"messages"}),
     ),
     VimarSensorDescription(
         key="rubrica_ver",

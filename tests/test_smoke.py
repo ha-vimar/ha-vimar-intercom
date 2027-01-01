@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-PURE = ["const", "qr_decoder", "model_detect", "srtp", "rubrica_import", "runtime", "plant_state", "log_redact", "validate", "rest_client", "discovery", "cloud_phonebook"]
+PURE = ["const", "qr_decoder", "model_detect", "srtp", "rubrica_import", "runtime", "plant_state", "log_redact", "validate", "rest_client", "discovery", "cloud_phonebook",
+        "mailbox"]
 
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "vimar_intercom"
 

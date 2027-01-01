@@ -105,6 +105,9 @@ call_state = {
     "info_unsupported": False,  # peer answered 405/501 to INFO picture_fast_update in this dialog
 }
 
+# Call-ID of the last call that plays a video message (#55): a ring ends it.
+playback_cid: str | None = None
+
 pending_responses: dict[str, asyncio.Queue] = {}
 _CANCEL = object()   # messo nella coda di do_call da do_hangup: annulla l'INVITE
 incoming_requests: asyncio.Queue = None
@@ -1509,14 +1512,16 @@ async def send_message(target_uri, body_text, extra_headers=None, timeout=15):
 NO_ANSWER = "No answer"
 
 
-async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
+async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None, playback=False):
     """INVITE a SIP target (default: intercom targa 55001).
 
     silence_limit: solo per la vista in uscita ("Vedi esterno"), vedi media.setup_media.
     answer_timeout: give up (CANCEL) after this many seconds without a final
     answer, instead of 45, and return NO_ANSWER: the caller may try again.
     ring_timeout: the same, sooner, when a 100 Trying came and no 180/183
-    followed within this many seconds (a panel that swallowed the INVITE)."""
+    followed within this many seconds (a panel that swallowed the INVITE).
+    playback: a video message (#55), which a ring may end: see handle_incoming_invite."""
+    global playback_cid
     if not registered:
         _LOGGER.error("do_call: NOT registered")
         return False, "Non registrato"
@@ -1536,6 +1541,8 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     if trace.ON:
         trace.call_start(cid, incoming=False)
     call_state["call_id"] = cid
+    if playback:
+        playback_cid = cid
     call_state["from_tag"] = ftag
     call_state["original_target"] = target_uri
     call_state["local_sdp"] = sdp
@@ -2110,6 +2117,19 @@ def local_hangup() -> bool:
     return _local_hangup
 
 
+def _bye_of_the_call() -> tuple[str, str, str, str, str]:
+    """What the BYE of the current call needs, for _send_authenticated_bye."""
+    to_uri = call_state.get("original_target") or R.INTERCOM
+    target_uri, route = _dialog_target(call_state.get("remote_contact"), to_uri,
+                                       call_state.get("route_set"))
+    to_hdr = f"<{to_uri}>"
+    if ttag := call_state["to_tag"]:
+        to_hdr += f";tag={ttag}"
+    ftag = call_state["from_tag"] or local_tag or _gen("")
+    return (call_state["call_id"], target_uri, route, to_hdr,
+            f"<sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={ftag}")
+
+
 async def do_hangup(on_local_end=None):
     """End the call: at once locally, then wait for the BYE's answer.
 
@@ -2140,17 +2160,8 @@ async def do_hangup(on_local_end=None):
             on_local_end()
         return
 
-    cid = call_state["call_id"]
-    ftag = call_state["from_tag"] or local_tag or _gen("")
-    ttag = call_state["to_tag"] or ""
-
-    to_uri = call_state.get("original_target") or R.INTERCOM
-    target_uri, route = _dialog_target(call_state.get("remote_contact"), to_uri,
-                                       call_state.get("route_set"))
-    to_hdr = f"<{to_uri}>"
-    if ttag:
-        to_hdr += f";tag={ttag}"
-    from_hdr = f"<sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={ftag}"
+    bye = _bye_of_the_call()
+    cid = bye[0]
 
     # INFO: nei log del campo si deve leggere chi ha chiuso, noi o il citofono.
     _LOGGER.info("BYE inviato da Home Assistant (call %s)", cid[:24])
@@ -2168,7 +2179,7 @@ async def do_hangup(on_local_end=None):
     try:
         await media.stop_media()
         await broadcast("call_ended", "Chiamata terminata")
-        await _send_authenticated_bye(cid, target_uri, route, to_hdr, from_hdr, on_sent=on_local_end)
+        await _send_authenticated_bye(*bye, on_sent=on_local_end)
     finally:
         if call_state["call_id"] == cid:
             # Altrimenti BYE incrociati: handle_incoming_bye ha già ripulito, o è già
@@ -2325,6 +2336,33 @@ async def handle_incoming_invite(raw):
             await send(resp)
         return
 
+    async def _refused_while_closing() -> bool:
+        """The ring was cancelled while we closed the call it takes the place of."""
+        if pending_incoming["cid"] != cid or not pending_incoming["cancelled"]:
+            return False
+        _LOGGER.info("Ring %s cancelled while the call before it was closing", cid[:24])
+        resp = (f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
+                f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
+                f"Content-Length: 0\r\n\r\n")
+        pending_incoming["resp"] = resp
+        await send(resp)
+        return True
+
+    if in_call and not calling and not ringing() and call_state["call_id"] == playback_cid:
+        # Somebody is at the door while a video message plays (#55): the ring wins.
+        # No 486, and the recording is closed with its BYE in the background.
+        _LOGGER.info("Ring while a video message plays: closing the message")
+        bye = _bye_of_the_call()
+        _set_in_call(False)
+        _clear_call_state()
+        pending_incoming.update(cid=cid, branch=_via_branch(hdrs), resp=None,
+                                cancelled=False, cancelled_elsewhere=False)
+        _spawn(_send_authenticated_bye(*bye), "BYE of the video message failed")
+        await media.stop_media()
+        await broadcast("call_ended", "Chiamata terminata")
+        if await _refused_while_closing():
+            return
+
     if not R.USE_LOCAL_UDP and in_call and not calling and not ringing():
         # Cloud-only belt-and-suspenders recovery when a remote BYE was lost on
         # the cloud relay: a single-bus Vimar panel cannot be talking to us AND
@@ -2352,13 +2390,7 @@ async def handle_incoming_invite(raw):
                                     cancelled=False, cancelled_elsewhere=False)
             await media.stop_media()
             await broadcast("call_ended", "Chiamata terminata (nessun media)")
-            if pending_incoming["cid"] == cid and pending_incoming["cancelled"]:
-                _LOGGER.info("Ring %s cancelled while the dead call was closing", cid[:24])
-                resp = (f"SIP/2.0 487 Request Terminated\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
-                        f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
-                        f"Content-Length: 0\r\n\r\n")
-                pending_incoming["resp"] = resp
-                await send(resp)
+            if await _refused_while_closing():
                 return
 
     if ringing() or answering() or in_call or calling:
@@ -3001,11 +3033,17 @@ async def _process_request(raw, _fire):
     elif kind == "OPTIONS":
         _fire(handle_incoming_options(raw), "OPTIONS")
     elif kind == "MESSAGE":
-        _LOGGER.debug("SIP MESSAGE body=%r from=%s", body, hdrs.get("from",""))
         # Cap generoso (era 200: troncava GET_INIT_STATUS_REPLY ~266B → perdeva dnd/voicemail).
         panda = hdrs.get("panda", "").strip().lower()
+        # The answer to VM;GET_DB (#55): a whole file in Base64, neither logged nor cut.
+        mailbox_file = panda == "grey" and hdrs.get("koala", "").strip().lower() == "mailbox.db"
+        _LOGGER.debug("SIP MESSAGE body=%r from=%s",
+                      f"<mailbox.db, {len(body or '')} characters>" if mailbox_file else body,
+                      hdrs.get("from", ""))
         if _is_duplicate(kind, hdrs):
             _LOGGER.debug("Duplicate MESSAGE, answered but not broadcast")
+        elif mailbox_file:
+            await broadcast("mailbox", body or "")
         elif panda != "blue":
             # The apps drop every MESSAGE whose Panda is not blue, header missing
             # included (PROTOCOL §4): a text message must not reach the parser.

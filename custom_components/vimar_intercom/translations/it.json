@@ -611,6 +611,20 @@
             "name": "Totale"
           }
         }
+      },
+      "video_messages": {
+        "name": "Videomessaggi",
+        "state_attributes": {
+          "messages": {
+            "name": "Messaggi"
+          },
+          "total": {
+            "name": "Totale"
+          },
+          "full": {
+            "name": "Segreteria piena"
+          }
+        }
       }
     },
     "switch": {
@@ -821,6 +835,40 @@
         "sip_timeout": {
           "name": "Timeout SIP per sonda",
           "description": "Quanto aspettare la risposta SIP (200/202/404) di ogni sonda prima di passare oltre. Via cloud il relay può rispondere 202 (accettato, non consegnato) solo dopo ~15 s, quindi usare 20."
+        }
+      }
+    },
+    "play_videomessage": {
+      "name": "Riproduci videomessaggio",
+      "description": "Apre un videomessaggio della segreteria come una chiamata: si vede nella camera e nella card, e alla fine si chiude da solo. Uno squillo lo interrompe.",
+      "fields": {
+        "id": {
+          "name": "ID del messaggio",
+          "description": "L'id nel sensore Videomessaggi. Vuoto: il più recente non ancora visto."
+        }
+      }
+    },
+    "mark_videomessage_read": {
+      "name": "Segna videomessaggio come visto",
+      "description": "Chiede al Tab di segnare un videomessaggio come visto, per tutta la casa. Sperimentale: il comando viene dall'app VIEW e non è ancora confermato su un impianto vero.",
+      "fields": {
+        "id": {
+          "name": "ID del messaggio",
+          "description": "L'id nel sensore Videomessaggi."
+        }
+      }
+    },
+    "delete_videomessage": {
+      "name": "Cancella videomessaggio",
+      "description": "Chiede al Tab di cancellare un videomessaggio, o tutti, per tutta la casa. Non si può annullare. Sperimentale: il comando viene dall'app VIEW e non è ancora confermato su un impianto vero.",
+      "fields": {
+        "id": {
+          "name": "ID del messaggio",
+          "description": "L'id nel sensore Videomessaggi."
+        },
+        "all": {
+          "name": "Tutti i messaggi",
+          "description": "Al posto dell'id: svuota tutta la segreteria."
         }
       }
     }

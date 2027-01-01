@@ -21,6 +21,7 @@ from . import sip_client as sip
 from .plant_messages import SIP_ID_NAMES as SIP_ID_NAMES
 from .plant_messages import PlantMessages, sip_id_names
 from .ring_media import RingMedia
+from .video_messages import VideoMessages
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -154,7 +155,7 @@ DOOR_SEND_FAILED = "send_failed"
 MODEL_PROBE_TARGETS = ("55001", "55002", "60001")
 
 
-class VimarIntercomHub(PlantMessages, RingMedia):
+class VimarIntercomHub(PlantMessages, RingMedia, VideoMessages):
     """Orchestrates SIP registration, calls, door control, and media."""
 
     _sim_ring: asyncio.Task | None = None  # simulate_ring in progress
@@ -171,6 +172,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Panels whose default door command was already logged (#58): once each.
         self._door_default_logged: set[str] = set()
         self._door_lock = asyncio.Lock()
+        self._mailbox_lock = asyncio.Lock()
         self._video_end_callbacks: list[Callable] = []  # video finito: la camera ferma lo stream di HA
         self._call_start_callbacks: list[Callable] = []  # chiamata risposta: HomeKit ritira lo standby inutilizzato
         self._state_callbacks: list[Callable] = []
@@ -1486,6 +1488,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         return results
 
     async def _handle_broadcast(self, msg_type, msg):
+        if msg_type == "mailbox":  # a whole file: not for the log, nor for the clients
+            self.on_mailbox_file(msg)
+            return
         _LOGGER.debug("[%s] %s", msg_type, msg)
         if msg_type == "glare_answered_elsewhere":
             # Glare race: another device won the ring right as our 200 OK

@@ -46,8 +46,9 @@ integration only knows version 1 and has no migration for it, so the old entry s
   icons you set on the old ones don't carry over. Entity ids may differ too (the camera, for one, was
   `camera.vimar_intercom_intercom` and is now `camera.intercom`): check yours against
   [Entities](ENTITIES.md). History only carries over where an id happens to come out the same.
-- **Services:** the old `play_video_message`, `mark_video_message_read`, `delete_video_message`,
-  `delete_all_video_messages` and `clear_missed_calls` have no equivalent here yet. This
+- **Services:** the old `play_video_message`, `mark_video_message_read` and `delete_video_message` are
+  now `play_videomessage`, `mark_videomessage_read` and `delete_videomessage` (with `all: true` for the
+  old `delete_all_video_messages`). `clear_missed_calls` has no equivalent here yet. This
   integration has `call`, `answer`, `decline`, `hangup`, `open_door` and a few more, listed in
   [Entities, services and automations](ENTITIES.md#services-servicesyaml).
 - **Events:** the old `vimar_intercom_ring` bus event is gone. The doorbell is an `event` entity:
@@ -55,7 +56,7 @@ integration only knows version 1 and has no migration for it, so the old entry s
   that is the ringing sensor's `chiamante` attribute and the *Last caller* sensor (`sensor.vimar_intercom_intercom_ultimo_chiamante`). `vimar_intercom_missed_call` exists but with a different payload, and the old
   `vimar_intercom_video_message` is now `vimar_intercom_videomessage`, also with a different
   payload. Details in [Events](ENTITIES.md#events).
-- **Not here (yet):** the video-message list and playback, the missed-calls counter (the last-missed-call
+- **Not here (yet):** the missed-calls counter (the last-missed-call
   sensor has a `totale` attribute, counted since startup), the next/previous camera buttons and the reconnect button.
 - **Dashboard card:** the type is still `custom:vimar-intercom-card` and it still loads by itself,
   with nothing to add under Resources. The options are different, though (`title`, `device_id`,

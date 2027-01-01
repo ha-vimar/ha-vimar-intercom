@@ -101,6 +101,7 @@ ACTUATORS: list = []
 # sovrascritti in options (manualmente o dall'importer rubrica.db).
 SGA_TARGET:  str = _const.SGA_TARGET
 PICG_TARGET: str = _const.PICG_TARGET
+VM_PREFIX:   str = ""   # empty: not known (#55)
 # Messaggio di assenza: file audio fatto sentire se dopo N s squilla ancora (0 = mai).
 # Senza file, un testo letto dal TTS di HA (motore AWAY_MESSAGE_TTS; vuoto = il
 # predefinito di HA): vedi away_tts.py.
@@ -269,7 +270,7 @@ def configure(data: dict) -> None:
     global USE_LOCAL_UDP, LOCAL_UDP_PORT, MEDIA_ENC_OPTION, VIDEO_ENABLED
     global INTERCOM, DOOR_ESTERNO, VOICE_ANSWER
     global ACTUATORS
-    global SGA_TARGET, PICG_TARGET
+    global SGA_TARGET, PICG_TARGET, VM_PREFIX
     global CAMERA_TARGET, INTERNAL_PANEL_TARGET, DOOR_TARGET, CAMERA_TARGET_CONFIGURED, DOOR_OPEN_CURRENT
     global AWAY_MESSAGE_FILE, AWAY_MESSAGE_TEXT, AWAY_MESSAGE_TTS, AWAY_MESSAGE_DELAY
     global SNAPSHOT_DIR, SNAPSHOT_DELAY, VIEW_KEEPALIVE, ALLOWED_USERS
@@ -336,6 +337,9 @@ def configure(data: dict) -> None:
     # e non vuoto, altrimenti il default storico in const.py (55001).
     SGA_TARGET  = (str(data.get("sga_target") or "").strip()) or _const.SGA_TARGET
     PICG_TARGET = (str(data.get("picg_target") or "").strip()) or _const.PICG_TARGET
+
+    # The mailbox's extension prefix, saved by the phonebook import (#55).
+    VM_PREFIX = str(data.get("vm_prefix") or "").strip()
 
     # A panel chosen by the user, else one learned from the plant (see
     # hub._camera_fallback), else the historical default.

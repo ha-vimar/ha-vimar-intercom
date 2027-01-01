@@ -534,6 +534,7 @@ LEGACY_IDS = {
     "e1_last_command": "sensor.vimar_intercom_intercom_ultimo_comando",
     "e1_last_message_in": "sensor.vimar_intercom_intercom_ultimo_messaggio_ricevuto",
     "e1_vm_level": "sensor.vimar_intercom_intercom_spazio_segreteria",
+    "e1_video_messages": "sensor.vimar_intercom_intercom_videomessaggi",
     "e1_rubrica_ver": "sensor.vimar_intercom_intercom_versione_rubrica",
     "e1_last_missed_call": "sensor.vimar_intercom_intercom_ultima_chiamata_persa",
     "e1_segreteria": "switch.vimar_intercom_segreteria",
@@ -602,6 +603,7 @@ def test_every_attribute_has_a_translated_name(tmp_path, monkeypatch):
     entities = _every_entity(tmp_path)
     hub = next(e for e in entities.values() if hasattr(e, "_hub"))._hub
     hub.devices, hub.devices_public, hub.devices_summary = [], [], []
+    hub.video_messages = []
     hub.ring_media = types.MethodType(hub_mod.VimarIntercomHub.ring_media, hub)
     tables = {name: json.loads((BASE / name).read_text(encoding="utf-8"))["entity"]
               for name in ("strings.json", "translations/en.json", "translations/it.json")}

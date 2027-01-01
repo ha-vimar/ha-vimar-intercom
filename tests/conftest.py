@@ -185,7 +185,7 @@ def _stub_ha() -> None:
     ha.components.camera.CameraEntityFeature = types.SimpleNamespace(STREAM=2)
     # DeviceInfo is a TypedDict in Home Assistant: a plain dict behaves the same.
     ha.helpers.device_registry.DeviceInfo = dict
-    _mod("voluptuous", Schema=_Any, Required=_Any, Optional=_Any, All=_Any, Coerce=_Any, In=_Any, Range=_Any,
+    _mod("voluptuous", Schema=_Any, Any=_Any, Required=_Any, Optional=_Any, All=_Any, Coerce=_Any, In=_Any, Range=_Any,
          Match=_Any, Invalid=type("Invalid", (Exception,), {}))
 
 

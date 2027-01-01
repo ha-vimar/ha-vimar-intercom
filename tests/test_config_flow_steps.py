@@ -716,6 +716,14 @@ def test_the_confirmation_explains_each_value(of, imported, options, key, expect
     assert expected in result["description_placeholders"][key]
 
 
+@pytest.mark.parametrize("system, saved_before, expected", [
+    ({"VM_PREFIX": "8000"}, "7000", "8000"), ({}, "7000", "7000"), ({"VM_PREFIX": "x"}, None, "")])
+def test_the_import_saves_the_prefix_that_plays_the_video_messages(of, system, saved_before, expected):
+    """#55: without it, over the cloud, the message's extension is not known."""
+    flow = _confirm_flow(of, {"actuators": ACTUATORS, "system": system}, {"vm_prefix": saved_before})
+    assert asyncio.run(flow.async_step_import_confirm({}))["data"]["vm_prefix"] == expected
+
+
 def test_a_picg_declared_by_the_intercom_equal_to_the_configured_one(of):
     flow = _confirm_flow(of, {"actuators": ACTUATORS, "sga": "55001"}, {"picg_target": "61000"}, "61000")
     result = asyncio.run(flow.async_step_import_confirm())

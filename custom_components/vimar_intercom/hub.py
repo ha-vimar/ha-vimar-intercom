@@ -73,6 +73,18 @@ LOCAL_UDP_RING_TIMEOUT = 3.0
 LOCAL_UDP_CALL_BUDGET = 21.0       # from the first INVITE
 LOCAL_UDP_TAP_LIMIT = 24.0          # from the tap, settle included: inside /av's 25 s
 LOCAL_UDP_MIN_TRY = 5.0             # a try needs room for an answer
+# Cloud TLS only: measured on a Tab 7S Up 40517, an INVITE sent immediately
+# after a BYE (4 ms after 200 BYE, 206 ms after tx_bye) got 180 Ringing +
+# CALL_INFO and never sent 200 OK for the entire 15 s HomeKit CALL_WAIT
+# (normal cloud answers take ~1.0 s on 40517, ~1.15 s on 40515). A brief
+# post-dialog settle (0 ms on cold calls) and a bounded retry inside HomeKit's
+# 15 s CALL_WAIT recover a swallowed cloud INVITE without touching local UDP.
+CLOUD_SETTLE = 2.0
+CLOUD_ANSWER_TIMEOUT = 6.0
+CLOUD_RING_TIMEOUT = 4.0
+CLOUD_CALL_BUDGET = 14.0            # from the first INVITE
+CLOUD_TAP_LIMIT = 14.5              # from the tap, settle included: inside HomeKit's 15 s CALL_WAIT
+CLOUD_MIN_TRY = 4.0                 # a try needs room for a cloud answer (~1.0-1.2 s + 407)
 
 
 def sip_uri(target) -> str:
@@ -806,14 +818,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._video_ended()
 
     async def _call_panel(self, target, still_wanted, **kw) -> tuple[bool, str]:
-        """Call a video panel (None: R.INTERCOM). On local UDP: let the panel
-        settle after the last dialog, and try again a call it swallows (see
-        LOCAL_UDP_SETTLE), while `still_wanted()`. The cloud call is
-        unchanged: at once, 45 s, no retry."""
+        """Call a video panel (None: R.INTERCOM). Both transports let the panel
+        settle after the last dialog and retry a swallowed INVITE while
+        `still_wanted()`, each with its own timings and code path."""
         if not R.USE_LOCAL_UDP:
-            if not still_wanted():
-                return False, "Not wanted any more"
-            return await sip.do_call(target=target, **kw)
+            return await self._call_panel_cloud(target, still_wanted, **kw)
         tapped, started = time.monotonic(), None
         tries, last_try = 0, -1e9
 
@@ -846,6 +855,58 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 return ok, msg
             _LOGGER.warning("The panel did not answer (%s): trying again in %.0fs",
                             msg, LOCAL_UDP_SETTLE)
+
+    async def _call_panel_cloud(self, target, still_wanted, **kw) -> tuple[bool, str]:
+        """Cloud TLS panel call: wait out CLOUD_SETTLE after a recent dialog
+        (0 ms on cold calls), bound each try with CLOUD_ANSWER_TIMEOUT /
+        CLOUD_RING_TIMEOUT, and cancel + retry a swallowed INVITE inside
+        HomeKit's 15 s CALL_WAIT."""
+        if not still_wanted():
+            return False, "Not wanted any more"
+        tapped, started = time.monotonic(), None
+        tries, last_try = 0, -1e9
+
+        def time_left() -> float:
+            now = time.monotonic()
+            return min(CLOUD_CALL_BUDGET - (now - started), CLOUD_TAP_LIMIT - (now - tapped))
+        ok, msg = False, "Not wanted any more"
+        while True:
+            if not await self._settle_cloud(still_wanted, last_try):
+                return ok, msg
+            if started is None:
+                started = time.monotonic()
+            left = time_left()
+            tries += 1
+            ok, msg = await sip.do_call(
+                target=target, answer_timeout=max(1.0, min(CLOUD_ANSWER_TIMEOUT, left)),
+                ring_timeout=CLOUD_RING_TIMEOUT, **kw)
+            last_try = time.monotonic()
+            if ok or not msg.startswith(sip.NO_ANSWER) or not still_wanted():
+                return ok, msg
+            left = time_left()
+            if left < CLOUD_SETTLE + CLOUD_MIN_TRY:
+                _LOGGER.warning("Cloud panel did not answer (%s) after %d tries in %.0fs: giving up",
+                                msg, tries, last_try - started)
+                return ok, msg
+            _LOGGER.warning("Cloud panel did not answer (%s): trying again in %.0fs",
+                            msg, CLOUD_SETTLE)
+
+    async def _settle_cloud(self, still_wanted, last_try: float) -> bool:
+        """Cloud TLS: wait until CLOUD_SETTLE after the last dialog or our own
+        cancelled try, whichever is later. Meanwhile _panel_retry keeps
+        call_coming True so /av and HomeKit keep waiting."""
+        wait = CLOUD_SETTLE - (time.monotonic() - max(self._dialog_ended_at, last_try))
+        if wait <= 0:
+            return True
+        if trace.ON:
+            trace.event("hub", "settle", wait_ms=wait * 1000)
+        _LOGGER.info("Cloud panel call in %.1fs: the panel is settling after the last call", wait)
+        self._panel_retry = True
+        try:
+            await asyncio.sleep(wait)
+        finally:
+            self._panel_retry = False
+        return still_wanted()
 
     async def _settle(self, still_wanted, last_try: float) -> bool:
         """Wait until LOCAL_UDP_SETTLE after the last dialog on the line, or our
@@ -1526,6 +1587,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 if trace.ON:
                     trace.event("call", "ring_ended")
                     trace.call_ending()
+                if not R.USE_LOCAL_UDP:
+                    self._dialog_ended_at = time.monotonic()
                 # Ring preview ended without becoming an answered call: stop any
                 # pending SNAPSHOT_DELAY photo refinement from capturing frames
                 # of a subsequent unrelated outgoing view. Keep _ring_gen intact

@@ -97,6 +97,7 @@ def _auto_call(hub, monkeypatch, results, *, during_pause=None):
     """A view's auto-call; do_call answers with `results` in turn.
     `during_pause` runs 5 ms into the 50 ms pause between the two tries."""
     monkeypatch.setattr(hub_mod, "LOCAL_UDP_SETTLE", 0.05)
+    monkeypatch.setattr(hub_mod, "CLOUD_SETTLE", 0.05)
     calls = []
 
     async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
@@ -204,16 +205,55 @@ def test_a_refusal_is_not_retried(hub, monkeypatch):
     assert len(calls) == 1
 
 
-def test_on_the_cloud_the_view_call_keeps_its_45_s(hub, monkeypatch):
+def test_on_the_cloud_an_unanswered_view_call_is_retried(hub, monkeypatch):
+    """A cloud 40517 panel can swallow an INVITE at 180 Ringing (measured live
+    right after a BYE): cloud panel calls bound each try and retry once inside
+    HomeKit's 15 s CALL_WAIT."""
     monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
-    calls = _auto_call(hub, monkeypatch, [(False, "Timeout (45s)")])
-    assert calls == [None]
+    calls = _auto_call(hub, monkeypatch, [NO, (True, "Connesso!")])
+    assert calls == [hub_mod.CLOUD_ANSWER_TIMEOUT] * 2
+    assert hub._auto_called
+
+
+def test_on_the_cloud_retries_stop_when_budget_runs_out(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(hub_mod, "CLOUD_SETTLE", 0.01)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(hub_mod, "time", types.SimpleNamespace(monotonic=lambda: clock["t"]))
+    calls = []
+
+    async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
+        calls.append((answer_timeout, ring_timeout))
+        clock["t"] += answer_timeout
+        return NO
+
+    monkeypatch.setattr(sip, "do_call", do_call)
+    hub._stream_viewers, hub._auto_called = 1, True
+    hub._auto_gen += 1
+    asyncio.run(hub._do_auto_call(hub._auto_gen))
+    assert calls == [(6.0, 4.0), (6.0, 4.0)]
+    assert clock["t"] <= hub_mod.CLOUD_TAP_LIMIT
+    assert not hub._auto_called
+
+
+def test_on_the_cloud_a_refusal_is_not_retried(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    calls = _auto_call(hub, monkeypatch, [(False, "486 Busy Here")])
+    assert calls == [hub_mod.CLOUD_ANSWER_TIMEOUT]
+
+
+def test_on_the_cloud_no_second_try_once_viewer_leaves_during_settle(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    calls = _auto_call(hub, monkeypatch, [NO],
+                       during_pause=lambda: setattr(hub, "_stream_viewers", 0))
+    assert len(calls) == 1
 
 
 # ─── the card's "view outside" and the call buttons: explicit calls (#44) ────
 
 def _explicit(hub, monkeypatch, results, target=None, *, during_pause=None):
     monkeypatch.setattr(hub_mod, "LOCAL_UDP_SETTLE", 0.05)
+    monkeypatch.setattr(hub_mod, "CLOUD_SETTLE", 0.05)
     calls, pending = [], []
 
     async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
@@ -269,10 +309,22 @@ def test_a_call_to_a_flat_keeps_its_45_s_and_no_retry(hub, monkeypatch):
     assert calls == [("sip:60001@plant.example.test", None, None)]
 
 
-def test_on_the_cloud_an_explicit_call_is_unchanged(hub, monkeypatch):
+def test_on_the_cloud_an_explicit_panel_call_is_retried(hub, monkeypatch):
     monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
-    ok, calls, _ = _explicit(hub, monkeypatch, [(False, "Timeout (45s)")])
-    assert calls == [(None, None, None)]
+    ok, calls, pending = _explicit(hub, monkeypatch, [NO, (True, "Connesso!")],
+                                   during_pause=lambda: None)
+    assert ok
+    timeouts = (hub_mod.CLOUD_ANSWER_TIMEOUT, hub_mod.CLOUD_RING_TIMEOUT)
+    assert calls == [(None, *timeouts)] * 2
+    assert pending == [True]
+
+
+def test_on_the_cloud_a_call_to_a_flat_keeps_its_45_s_and_no_retry(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(R, "INTERCOM", "sip:55100@plant.example.test")
+    monkeypatch.setattr(hub_mod, "sip_uri", lambda t: f"sip:{t}@plant.example.test")
+    ok, calls, _ = _explicit(hub, monkeypatch, [(False, "Timeout (45s)")], target="60001")
+    assert calls == [("sip:60001@plant.example.test", None, None)]
 
 
 def test_async_hangup_stops_a_pending_retry(hub, monkeypatch):
@@ -294,6 +346,7 @@ def _first_try_delay(hub, monkeypatch, ended_ago, *, local=True):
     seconds before the call, and what /av saw meanwhile."""
     monkeypatch.setattr(R, "USE_LOCAL_UDP", local)
     monkeypatch.setattr(hub_mod, "LOCAL_UDP_SETTLE", 0.3)
+    monkeypatch.setattr(hub_mod, "CLOUD_SETTLE", 0.3)
     seen = {}
 
     async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
@@ -328,9 +381,55 @@ def test_a_call_long_after_the_last_dialog_goes_at_once(hub, monkeypatch):
     assert waited < 0.1
 
 
-def test_on_the_cloud_a_call_never_waits_to_settle(hub, monkeypatch):
-    waited, _ = _first_try_delay(hub, monkeypatch, ended_ago=0.1, local=False)
+def test_on_the_cloud_a_call_right_after_a_dialog_waits_to_settle(hub, monkeypatch):
+    waited, seen = _first_try_delay(hub, monkeypatch, ended_ago=0.1, local=False)
+    assert 0.15 <= waited < 1.0, "until CLOUD_SETTLE after the end, not at once"
+    assert seen["coming"], "meanwhile HomeKit and /av see a call coming"
+
+
+def test_on_the_cloud_a_cold_call_goes_at_once(hub, monkeypatch):
+    waited, _ = _first_try_delay(hub, monkeypatch, ended_ago=10, local=False)
     assert waited < 0.1
+
+
+def test_on_the_cloud_ring_ended_starts_the_settle_clock(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    before = hub_mod.time.monotonic()
+    asyncio.run(hub._handle_broadcast("ring_ended", "Chiamata cancellata"))
+    assert hub._dialog_ended_at >= before
+
+
+def test_on_the_cloud_settle_emits_trace_event(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    monkeypatch.setattr(hub_mod, "CLOUD_SETTLE", 0.05)
+    events = []
+    monkeypatch.setattr(hub_mod.trace, "ON", True)
+    monkeypatch.setattr(hub_mod.trace, "event", lambda layer, ev, **kw: events.append((layer, ev, kw)))
+    hub._dialog_ended_at = hub_mod.time.monotonic()
+    ok = asyncio.run(hub._settle_cloud(lambda: True, -1e9))
+    assert ok and events and events[0][:2] == ("hub", "settle")
+
+
+def test_on_the_cloud_a_settle_before_first_try_leaves_room_for_a_second(hub, monkeypatch):
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", False)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(hub_mod, "time", types.SimpleNamespace(monotonic=lambda: clock["t"]))
+    calls = []
+
+    async def settle(still_wanted, last_try):
+        clock["t"] += hub_mod.CLOUD_SETTLE
+        return still_wanted()
+
+    async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_timeout=None):
+        calls.append(answer_timeout)
+        clock["t"] += answer_timeout
+        return (False, f"{sip.NO_ANSWER} (6s)") if len(calls) == 1 else (True, "Connesso!")
+
+    monkeypatch.setattr(hub, "_settle_cloud", settle)
+    monkeypatch.setattr(sip, "do_call", do_call)
+    ok, _ = asyncio.run(hub.async_call())
+    assert ok and len(calls) == 2
+    assert clock["t"] <= hub_mod.CLOUD_TAP_LIMIT + 0.1
 
 
 def test_the_next_try_settles_after_our_own_cancelled_try(hub, monkeypatch):

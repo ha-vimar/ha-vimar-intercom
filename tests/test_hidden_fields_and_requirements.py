@@ -22,7 +22,7 @@ COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "vimar_i
 DECLARED = {"Crypto": "pycryptodome", "dns": "dnspython", "pyhap": "HAP-python",
             "pyqrcode": "PyQRCode", "base36": "base36"}
 # Requirements of Home Assistant itself: always installed.
-CORE = {"homeassistant", "voluptuous", "aiohttp", "requests", "cryptography"}
+CORE = {"homeassistant", "voluptuous", "aiohttp", "requests"}
 
 
 @pytest.fixture

@@ -414,6 +414,7 @@ class Transcoder:
         self._proc: asyncio.subprocess.Process | None = None
         self._tasks: list[asyncio.Task] = []
         self._sinks: list = []
+        self._listening = False
         self._ready = False
         self._backlog_fn = lambda: ([], [])
         self._on_ready = None
@@ -646,9 +647,14 @@ class Transcoder:
             stderr=asyncio.subprocess.PIPE)
         # The decoder reports every lost packet it conceals. That is its job,
         # not a failure, and with the relay losing two in a hundred it would
-        # flood the Home Assistant log.
+        # flood the Home Assistant log. An early (defer=True) encoder that
+        # bound its port and timed out before any RTP arrived (a call that
+        # never answered) is benign too.
         self._tasks.append(asyncio.create_task(
-            log_stderr(self._proc, "ffmpeg transcode", concealment_is_normal=True)))
+            log_stderr(
+                self._proc, "ffmpeg transcode", concealment_is_normal=True,
+                timeout_is_normal=(lambda: self._listening and not self._ready) if defer else False,
+            )))
         if self.snapshots and self._proc.stdout is not None:
             self._tasks.append(asyncio.create_task(self._read_pictures(self._proc.stdout)))
         if self.on_exit is not None:
@@ -665,6 +671,7 @@ class Transcoder:
         if not self.running or not port_bound(self._in_port):
             await stop_ffmpeg(self._proc, fast=True)
             return False
+        self._listening = True
         self._backlog_fn, self._on_ready = backlog_fn, on_ready
         if trace.ON:
             trace.event(self._trace_name, "ready", self._trace_ref, ms=trace.ms_since(self._trace_started))

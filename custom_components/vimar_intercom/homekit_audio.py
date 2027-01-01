@@ -1116,7 +1116,7 @@ def _unlink_when_written(written: asyncio.Future) -> None:
 
 async def log_stderr(proc: asyncio.subprocess.Process, label: str,
                      concealment_is_normal: bool = False,
-                     timeout_is_normal: bool = False) -> None:
+                     timeout_is_normal=False) -> None:
     """Log what ffmpeg prints: at DEBUG, except real failures."""
     if not proc.stderr:
         return
@@ -1134,11 +1134,13 @@ async def log_stderr(proc: asyncio.subprocess.Process, label: str,
                 trace.once(name, "first_complaint", tref)
                 trace.count(name, "concealed" if any(c in low for c in DECODER_CONCEALMENT) else "other",
                             1, tref)
+            idle_ok = timeout_is_normal() if callable(timeout_is_normal) else timeout_is_normal
             benign = (closing or "exiting normally" in low
                       or (concealment_is_normal and any(c in low for c in DECODER_CONCEALMENT))
-                      or (timeout_is_normal and ("operation timed out" in low
-                                                 or "no filtered frames" in low
-                                                 or "output file is empty" in low)))
+                      or (idle_ok and ("operation timed out" in low
+                                       or "no filtered frames" in low
+                                       or "output file is empty" in low
+                                       or "error opening output file" in low)))
             if not benign and any(w in low for w in ("error", "failed", "invalid", "unable")):
                 _LOGGER.warning("%s: %s", label, text)
             else:

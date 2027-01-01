@@ -1029,6 +1029,21 @@ class TestFfmpegMessages:
         assert self.levels(caplog, [line]) == [("WARNING", line)]
         assert self.levels(caplog, [line], timeout_is_normal=True) == [("DEBUG", line)]
 
+    def test_callable_timeout_is_normal_quiets_early_transcoder_output_timeout(self, caplog):
+        lines = [
+            "Error opening output file rtp://127.0.0.1:35048?pkt_size=1200.",
+            "Error opening output files: Invalid argument",
+            "Unable to bind",
+        ]
+        state = {"idle": True}
+        assert self.levels(caplog, lines, timeout_is_normal=lambda: state["idle"]) == [
+            ("DEBUG", lines[0]), ("DEBUG", lines[1]), ("WARNING", lines[2]),
+        ]
+        state["idle"] = False
+        assert self.levels(caplog, lines[:2], timeout_is_normal=lambda: state["idle"]) == [
+            ("WARNING", lines[0]), ("WARNING", lines[1]),
+        ]
+
     def test_no_stderr_is_nothing_to_read(self):
         asyncio.run(audio.log_stderr(types.SimpleNamespace(stderr=None), "x"))
 

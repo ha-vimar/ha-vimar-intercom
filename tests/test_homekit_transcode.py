@@ -213,6 +213,41 @@ def test_a_deferred_start_feeds_nothing_until_begin(monkeypatch):
     assert attached == [1]
 
 
+def test_deferred_transcoder_quiets_idle_timeout_only_while_unbegun(monkeypatch):
+    """An early (defer=True) encoder that bound its UDP port and timed out
+    waiting for a call that never answered suppresses its timeout warning,
+    while startup failures (before port_bound) and mid-call errors still warn."""
+    import asyncio
+
+    captured = {}
+
+    async def fake_log(proc, label, **kw):
+        captured["timeout_is_normal"] = kw.get("timeout_is_normal")
+
+    async def spawn(*_a, **_kw):
+        return FakeSdpFfmpeg()
+
+    bound = {"ready": False}
+    monkeypatch.setattr(tc, "log_stderr", fake_log)
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: bound["ready"])
+
+    async def scenario():
+        t = tc.Transcoder(None, None)
+        start = asyncio.create_task(t.start(lambda: ([], []), defer=True))
+        await asyncio.sleep(0.02)
+        pred = captured["timeout_is_normal"]
+        assert callable(pred) and pred() is False, "startup error before port bind still warns"
+        bound["ready"] = True
+        assert await start
+        assert pred() is True, "listening without begin() treats 10 s RTP timeout as benign"
+        t.begin()
+        assert pred() is False, "once begun, mid-call errors warn again"
+        await t.stop()
+
+    asyncio.run(scenario())
+
+
 def test_the_frame_delay_is_measured_from_feed_to_encoder_output(monkeypatch):
     """How far behind the panel the re-encoded video runs (#56): input frames by
     their RTP timestamp relative to the first one fed, output frames likewise

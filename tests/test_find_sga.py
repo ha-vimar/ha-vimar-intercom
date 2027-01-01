@@ -244,3 +244,31 @@ def test_202_seguito_dalla_reply_resta_replied(monkeypatch, hub):
 ])
 def test_probe_outcome(ok, msg, atteso):
     assert hub_mod.VimarIntercomHub._probe_outcome(ok, msg) == atteso
+
+
+# ─── nothing found: silence is not a no (#14) ────────────────────────────────
+
+_SILENT = {"55001": "OK (200)", "55002": "OK (202)", "55003": "Timeout", "55004": "Errore: 503"}
+_RANGE = ["55000", "55001", "55002", "55003", "55004"]
+
+
+def test_a_fruitless_get_nicks_search_says_what_it_did_not_rule_out(monkeypatch, hub):
+    _impianto(monkeypatch, hub, _SILENT, replica_da=None)
+    r = asyncio.run(hub.async_find_picg(_RANGE, reply_wait=0.02, delay=0.001))
+    assert r["picg"] is None
+    assert r["inconclusive"] == ["55001", "55002", "55003", "55004"], "all but the 404"
+    assert "55003" in r["note"] and "get_init_status" in r["note"]
+
+
+def test_a_200_without_reply_to_get_init_status_rules_the_address_out(monkeypatch, hub):
+    _impianto(monkeypatch, hub, _SILENT, replica_da=None)
+    r = asyncio.run(hub.async_find_picg(_RANGE, probe="GET_INIT_STATUS", reply_wait=0.02, delay=0.001))
+    assert r["inconclusive"] == ["55002", "55003", "55004"]
+    assert "get_init_status" not in r["note"], "it is the probe just used"
+
+
+@pytest.mark.parametrize("answers, replies", [({}, None), ({"55003": "Timeout", "55004": "OK (200)"}, "55004")])
+def test_no_note_when_all_are_absent_or_the_picg_was_found(monkeypatch, hub, answers, replies):
+    _impianto(monkeypatch, hub, answers, replica_da=replies)
+    r = asyncio.run(hub.async_find_picg(["55003", "55004"], reply_wait=1, delay=0.001))
+    assert "inconclusive" not in r and "note" not in r

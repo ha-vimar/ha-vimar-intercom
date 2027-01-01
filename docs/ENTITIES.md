@@ -104,7 +104,9 @@ bounds how long each probe waits for its SIP answer; over the cloud relay use 20
 take ~15 s. The response lists every probe with its outcome: `absent` (404), `exists` (accepted, no
 reply), `queued` (`202`: the cloud relay accepted the message but no device took it, so nothing at that
 address can answer over the cloud), `replied`, `no_response`, `error`; plus `picg` and the nicknames the
-intercom declared.
+intercom declared. When nothing is found, `inconclusive` lists the addresses the search could not rule
+out, with a `note`: only a `404` proves that an address is not there. Silence to `GET_NICKS` in
+particular proves nothing on a 2FV2, where the VIEW app itself does not use it.
 
 
 ---

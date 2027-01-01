@@ -1864,6 +1864,18 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             return "no_response"
         return "error"
 
+    @staticmethod
+    def _unsettled(probes: list[dict], by_content: bool) -> list[str]:
+        """Addresses a fruitless search did not rule out (#14).
+
+        Only a 404 says nobody is there. A message the relay queued or nobody
+        answered may never have reached its panel, and a 200 with no
+        GET_NICKS_REPLY is not a no: the VIEW app does not send GET_NICKS to the
+        2FV2 models. A 200 to GET_INIT_STATUS with no reply does rule it out.
+        """
+        open_ = {QUEUED, "no_response", "error"} | ({"exists"} if by_content else set())
+        return [p["target"] for p in probes if p["outcome"] in open_]
+
     async def async_find_picg(
         self,
         targets: list[str],
@@ -1952,7 +1964,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             finally:
                 self._probe_waiter = None
                 self._probe_kind = None
-            return {
+            result = {
                 "ok": True,
                 "probe": probe,
                 "picg": picg,
@@ -1961,6 +1973,15 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 "nicknames": [{"role": n["role"], "ext": n["ext"], "name": n["name"]} for n in nicks],
                 "probes": probes,
             }
+            unsettled = [] if picg or candidates else self._unsettled(probes, by_content)
+            if unsettled:
+                result["inconclusive"] = unsettled
+                result["note"] = (
+                    "No PICG found, but these addresses are not ruled out: "
+                    + ", ".join(unsettled) + ". Only a 404 (absent) rules one out.")
+                if by_content:
+                    result["note"] += " Some models do not answer GET_NICKS: try probe get_init_status."
+            return result
 
     async def _request_init_status(self):
         """Chiede lo stato iniziale al PICG (GET_INIT_STATUS, Panda: blue).

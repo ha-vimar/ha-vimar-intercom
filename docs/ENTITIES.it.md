@@ -104,7 +104,9 @@ risposta SIP di ogni sonda; via relay cloud usa 20, perché il suo `202` può ar
 risposta elenca ogni sonda con il suo esito: `absent` (404), `exists` (accettata, nessuna reply),
 `queued` (`202`: il relay cloud ha accettato il messaggio ma nessun dispositivo l'ha preso, quindi via
 cloud a quell'indirizzo non risponde nessuno), `replied`, `no_response`, `error`; più `picg` e i
-nickname dichiarati.
+nickname dichiarati. Se non trova nulla, `inconclusive` elenca gli indirizzi che la ricerca non ha potuto
+escludere, con una nota (`note`): solo un `404` dimostra che l'indirizzo non c'è. In particolare il
+silenzio a `GET_NICKS` non dimostra nulla su un 2FV2, dove nemmeno l'app VIEW lo usa.
 
 
 ---

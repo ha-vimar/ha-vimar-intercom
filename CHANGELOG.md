@@ -6,6 +6,20 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.36] - 2027-01-01
+
+### Bug fixes
+
+- `dnspython` is now installed with the integration: without it, a cloud proxy other than the default one could not be reached ([#268](https://github.com/ha-vimar/ha-vimar-intercom/pull/268))
+
+### Security
+
+- The SIP password and the pairing QR text are hidden while you type them ([#268](https://github.com/ha-vimar/ha-vimar-intercom/pull/268))
+
+### Other changes
+
+- The HomeKit tests run with HAP-python 6, used by Home Assistant 2027.1 ([#269](https://github.com/ha-vimar/ha-vimar-intercom/pull/269))
+
 ## [1.0.35] - 2026-12-30
 
 ### Enhancements

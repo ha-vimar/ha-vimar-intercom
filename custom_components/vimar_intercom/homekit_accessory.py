@@ -154,6 +154,16 @@ RERING_RING_AGE = 20.0
 # opened 5-6 s into the ring. After this it starts again when a phone asks for
 # a session, 0.5-0.7 s ahead of the stream itself on 4G/5G.
 STANDBY_KEEP = 10.0
+# Grace period after the last HomeKit view closes before hanging up a call
+# HomeKit placed or answered. Tapping a rich doorbell notification on iOS
+# tears down the preview session and opens the Home app's full view ~130-200 ms
+# later (133-163 ms measured live on a 40517); hanging up immediately killed
+# the answered ring before SIP ACK even arrived.
+HANGUP_GRACE = 2.0
+# Extended grace when a phone starts SetupEndpoints during HANGUP_GRACE
+# (cellular/HomeHub setup -> start takes ~0.7-1.4 s). If the phone abandons
+# the setup without calling start_stream, the call still ends here.
+HANGUP_SETUP_GRACE = 3.0
 # Bounded restart delays after an unexpected mid-call transcoder exit or failed
 # startup, so cellular/HomeHub views promoted back onto transcoded video instead
 # of staying stuck on raw ~1.5 Mbit/s panel RTP for the rest of the call.
@@ -384,6 +394,7 @@ class VimarDoorbell(Camera):
         """Take ownership of the old encoders before another call can start."""
         self._call_gen += 1
         self._tc_retry_count = 0
+        self._cancel_pending_hangup()
         self._cancel_pending_reconfigure()
         self._cancel_transcoder_retry()
         self._retire_stale_generation_sessions(preserve_opening=preserve_opening)
@@ -1717,6 +1728,7 @@ class VimarDoorbell(Camera):
             "lock": asyncio.Lock(),
         }
         self._rewarm_standby()
+        self._extend_pending_hangup()
         if trace.ON:
             trace.event("homekit", "setup", trace.session_ref(self.sessions[session_id], opening=True))
         _LOGGER.debug("HomeKit: session %s, phone %s v%d a%d, ours v%d a%d",
@@ -1794,6 +1806,9 @@ class VimarDoorbell(Camera):
             self._release_held()
         session_info["_opening_call"] = True
         try:
+            if self._hangup_timer is not None:
+                _LOGGER.info("HomeKit: new view took over before hang-up")
+                self._cancel_pending_hangup()
             opened = await self._hub.stream_opened(reflex_guard=False)
             _mark(session_info, "stream_opened")
         finally:
@@ -2393,6 +2408,8 @@ class VimarDoorbell(Camera):
         pyhap's driver stop does it too (Camera.stop), but explicitly here the
         views' ffmpegs never outlive the integration, whatever pyhap does.
         """
+        pending_gen = self._hangup_gen if self._hangup_timer is not None else None
+        self._cancel_pending_hangup()
         self._cancel_pending_reconfigure()
         self._cancel_transcoder_retry()
         if self._held_timer is not None:
@@ -2401,6 +2418,10 @@ class VimarDoorbell(Camera):
         await asyncio.gather(
             *(self._close_session(info) for info in list(self.sessions.values())),
             return_exceptions=True)
+        if (pending_gen is not None and pending_gen == self._call_gen
+                and self._hub.should_hang_up_for_viewers(self._answered)):
+            self._answered = False
+            await self._hang_up(pending_gen)
         retiring = dict(getattr(self, "_retirements", {}))
         if retiring:
             await asyncio.gather(*retiring, return_exceptions=True)
@@ -2517,6 +2538,41 @@ class VimarDoorbell(Camera):
                             self._transcoder, self._effective_video_target(), allow_upscale=True)):
                     self._schedule_reconfigure(0.05, reason="viewer closed")
 
+    _hangup_timer: asyncio.TimerHandle | None = None
+    _hangup_gen: int | None = None
+
+    def _cancel_pending_hangup(self) -> None:
+        if self._hangup_timer is not None:
+            self._hangup_timer.cancel()
+            self._hangup_timer = None
+        self._hangup_gen = None
+
+    def _extend_pending_hangup(self) -> None:
+        """A new session called SetupEndpoints during HANGUP_GRACE: keep the
+        call alive long enough for start_stream() (0.7-1.4 s on 5G), while
+        still hanging up if the phone abandons the setup."""
+        if self._hangup_timer is None or self._closed:
+            return
+        self._hangup_timer.cancel()
+        self._hangup_timer = asyncio.get_running_loop().call_later(
+            HANGUP_SETUP_GRACE, self._fire_pending_hangup, self._hangup_gen)
+
+    def _schedule_hangup(self, gen: int) -> None:
+        self._cancel_pending_hangup()
+        self._hangup_gen = gen
+        self._hangup_timer = asyncio.get_running_loop().call_later(
+            HANGUP_GRACE, self._fire_pending_hangup, gen)
+
+    def _fire_pending_hangup(self, gen: int) -> None:
+        self._hangup_timer = None
+        self._hangup_gen = None
+        if gen != self._call_gen or self._live_sessions():
+            return
+        if self._hub.should_hang_up_for_viewers(self._answered):
+            self._answered = False
+            _LOGGER.info("HomeKit: last view closed, hanging up")
+            self._spawn(self._hang_up(gen))
+
     async def _hang_up_if_last(self, expected_gen: int | None = None) -> None:
         """The last view of a call HomeKit answered or placed is closed: hang up.
 
@@ -2525,6 +2581,12 @@ class VimarDoorbell(Camera):
         panel's own timeout, and v1.0.9 waits 30 s before ending an auto-call.
         A ring only previewed is left alone: the Tab can still answer it, and
         so is a call someone else (a camera card, /av) is still watching.
+
+        Wait HANGUP_GRACE before hanging up so an iOS handoff (e.g. tapping a
+        doorbell notification closes the preview session and opens the Home app
+        ~130-200 ms later) inherits the already-connected call instead of
+        sending BYE and colliding with a new INVITE. On unload (_closed) or
+        when HANGUP_GRACE is 0, hang up immediately.
 
         The hang-up is its own task: it runs inside the session's close, under
         its lock, so waiting for the cloud BYE round-trip (up to 5 s, including
@@ -2551,10 +2613,14 @@ class VimarDoorbell(Camera):
             if self._live_sessions():
                 return
         if self._hub.should_hang_up_for_viewers(self._answered):
-            self._answered = False
             gen = self._call_gen
-            _LOGGER.info("HomeKit: last view closed, hanging up")
-            self._spawn(self._hang_up(gen))
+            if self._closed or HANGUP_GRACE <= 0:
+                self._cancel_pending_hangup()
+                self._answered = False
+                _LOGGER.info("HomeKit: last view closed, hanging up")
+                self._spawn(self._hang_up(gen))
+            else:
+                self._schedule_hangup(gen)
 
     async def _hang_up(self, expected_gen: int | None = None) -> None:
         if expected_gen is not None and expected_gen != self._call_gen:

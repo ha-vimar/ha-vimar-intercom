@@ -75,6 +75,7 @@ def acc(monkeypatch):
     monkeypatch.setattr(hk, "AudioBridge", FakeBridge)
     monkeypatch.setattr(hk, "log_stderr", no_stderr)
     monkeypatch.setattr(hk, "ffmpeg_binary", lambda: "ffmpeg")
+    monkeypatch.setattr(hk, "HANGUP_GRACE", 0.0)
     monkeypatch.setattr(hk.asyncio, "create_subprocess_exec", spawn_ffmpeg)
     monkeypatch.setattr(hkm, "AudioTap", FakeTap)
     monkeypatch.setattr(hkm, "video_ready", lambda _hub: True)
@@ -4757,3 +4758,162 @@ def test_hold_views_finalizes_trace_totals_and_pauses_hold_media(transcoding, ac
     assert any(layer == "homekit" and ev == "view_held" for _, layer, ev in events)
     assert any(layer == "audio" and ev == "sent_probe_total" for _, layer, ev in events)
     assert all(call_seq >= 0 for call_seq, _, _ in events)
+
+
+# ── handoff grace before hanging up the last view ──
+
+
+def test_a_view_reopened_during_hangup_grace_keeps_the_answered_ring(acc, monkeypatch):
+    """Tapping an iOS doorbell notification tears down the preview session and
+    opens the Home app ~130-200 ms later: HANGUP_GRACE keeps the answered ring
+    alive for the second view instead of sending BYE mid-handoff."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "HANGUP_GRACE", 0.06)
+    _ringing(monkeypatch, a)
+    a._answer_on_open = True
+    s1 = session()
+    s2 = {**session(), "id": "s2", "stream_idx": 1}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.sessions = {"s1": s1, "s2": s2}
+        assert await a.start_stream(s1, {})
+        await asyncio.sleep(0.01)
+        assert a._answered and a._hub.in_call
+        await a.stop_stream(s1)
+        assert a._hangup_timer is not None and a._answered
+        assert "hangup" not in a._hub.log
+
+        # Second view takes over before HANGUP_GRACE expires.
+        await asyncio.sleep(0.02)
+        assert await a.start_stream(s2, {})
+        assert a._hangup_timer is None and a._answered
+        await asyncio.sleep(0.08)   # past the original grace window: still live
+        assert "hangup" not in a._hub.log and a._answered
+
+        # Closing the second view hangs up cleanly once HANGUP_GRACE elapses.
+        await a.stop_stream(s2)
+        assert "hangup" not in a._hub.log
+        await asyncio.sleep(0.09)
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+    assert a._hub.log[-1] == "hangup" and not a._answered
+
+
+def test_setup_endpoints_extends_hangup_grace_and_abandoned_setup_still_hangs_up(acc, monkeypatch):
+    """A 5G phone calling SetupEndpoints during HANGUP_GRACE extends the grace
+    to HANGUP_SETUP_GRACE; if it never calls start_stream, the call still ends."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "HANGUP_GRACE", 0.04)
+    monkeypatch.setattr(hk, "HANGUP_SETUP_GRACE", 0.12)
+    a._hub._auto_called = True
+    s1 = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.sessions = {"s1": s1}
+        assert await a.start_stream(s1, {})
+        await a.stop_stream(s1)
+        assert a._hangup_timer is not None
+
+        # SetupEndpoints arrives before HANGUP_GRACE expires.
+        await asyncio.sleep(0.02)
+        a._extend_pending_hangup()
+        await asyncio.sleep(0.05)   # past 0.04 s HANGUP_GRACE, inside 0.12 s setup grace
+        assert "hangup" not in a._hub.log and a._hangup_timer is not None
+
+        # Phone never sends start_stream: hangs up after HANGUP_SETUP_GRACE.
+        await asyncio.sleep(0.11)
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+    assert a._hub.log[-1] == "hangup"
+
+
+def test_extend_pending_hangup_is_noop_when_idle_or_closed(acc, monkeypatch):
+    a, _procs, _gate = acc
+    a._extend_pending_hangup()
+    assert a._hangup_timer is None
+
+    async def scenario():
+        monkeypatch.setattr(hk, "HANGUP_GRACE", 1.0)
+        a._schedule_hangup(a._call_gen)
+        timer = a._hangup_timer
+        a._closed = True
+        a._extend_pending_hangup()
+        assert a._hangup_timer is timer
+        a._cancel_pending_hangup()
+
+    asyncio.run(scenario())
+
+
+def test_generation_change_cancels_pending_hangup(acc, monkeypatch):
+    """If the panel hangs up (or a new ring arrives) during HANGUP_GRACE,
+    advancing the call generation cancels the pending hang-up timer."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "HANGUP_GRACE", 0.05)
+    a._hub._auto_called = True
+    s1 = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.sessions = {"s1": s1}
+        assert await a.start_stream(s1, {})
+        await a.stop_stream(s1)
+        assert a._hangup_timer is not None
+        a.on_video_ended()
+        assert a._hangup_timer is None
+        await asyncio.sleep(0.08)
+        await _drain_tasks(a)
+
+    asyncio.run(scenario())
+    assert "hangup" not in a._hub.log
+
+
+def test_fire_pending_hangup_guards_stale_gen_live_view_and_other_viewers(acc):
+    """_fire_pending_hangup skips stale generations, newly started views, and
+    calls another viewer (e.g. /av) started watching during HANGUP_GRACE."""
+    a, _procs, _gate = acc
+    a._answered = True
+
+    async def scenario():
+        a._call_gen = 2
+        a._fire_pending_hangup(1)                                  # stale gen
+        assert a._answered and "hangup" not in a._hub.log
+
+        a.sessions = {"s2": {"id": "s2", "starting": True}}
+        a._fire_pending_hangup(2)                                  # live view
+        assert a._answered and "hangup" not in a._hub.log
+
+        a.sessions = {}
+        a._hub._stream_viewers = 1                                 # /av watching
+        a._fire_pending_hangup(2)
+        assert a._answered and "hangup" not in a._hub.log
+
+    asyncio.run(scenario())
+
+
+def test_async_close_views_hangs_up_call_waiting_in_hangup_grace(acc, monkeypatch):
+    """Disabling HomeKit while a call is sitting in HANGUP_GRACE hangs up
+    immediately instead of waiting or leaking the call."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "HANGUP_GRACE", 30.0)
+    a._hub._auto_called = True
+    s1 = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        a.sessions = {"s1": s1}
+        assert await a.start_stream(s1, {})
+        await a.stop_stream(s1)
+        assert a._hangup_timer is not None and "hangup" not in a._hub.log
+        await a.async_close_views()
+        assert a._hangup_timer is None
+
+    asyncio.run(scenario())
+    assert a._hub.log[-1] == "hangup"

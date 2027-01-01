@@ -35,7 +35,7 @@ announced over mDNS `_eipvdes._tcp.local.`).
 | Calls | **only** through the cloud relay |
 | Media | **SRTP**, `RTP/SAVP` with `a=crypto AES_CM_128_HMAC_SHA1_80` |
 | Video | H.264 Baseline level 3.1: **320x240 @ 15 fps** on outgoing views (honours `b=AS:256`), **720x576 @ 25 fps (~1.5 Mbit/s, ~165 pkt/s)** on incoming ground-floor rings (ignores `b=AS:256` in our answer) |
-| A panel that just ended a call | like the 40507, an outgoing `INVITE` sent immediately after a `BYE` (measured 4 ms after `200 BYE` / 206 ms after `tx_bye`) can stall in `180 Ringing` without ever sending `200 OK`, and while wedged even `OPEN_2F` returns `200 OK` without pulsing the strike; settling 2 s after a dialog and cancelling/retrying a stalled `INVITE` recovers it |
+| A panel that just ended a call | like the 40507, an outgoing `INVITE` sent immediately after a `BYE` (measured 4 ms after `200 BYE` / 206 ms after `tx_bye`) can stall in `180 Ringing` without ever sending `200 OK`, and while wedged even `OPEN_2F` returns `200 OK` without pulsing the strike; the integration therefore settles 2 s after a dialog and cancels/retries a stalled cloud `INVITE` |
 
 Because outgoing views and incoming rings on the same 40517 panel produce two
 different H.264 resolutions and frame rates, cached SPS/PPS parameter sets are

@@ -66,7 +66,7 @@ HANGUP_BYE_TIMEOUT = 8.0
 # LOCAL_UDP_RING_TIMEOUT with a 100 and no 180 or after
 # LOCAL_UDP_ANSWER_TIMEOUT without a final answer, and is tried again as long
 # as it is wanted and LOCAL_UDP_CALL_BUDGET (inside /av's 25 s) leaves room.
-# The cloud relay answers at once (100 Trying); there, nothing changes.
+# Cloud TLS uses its own shorter settle and retry path below (CLOUD_*).
 LOCAL_UDP_SETTLE = 5.0
 LOCAL_UDP_ANSWER_TIMEOUT = 6.0      # the slowest real answer measured: 5.0 s
 LOCAL_UDP_RING_TIMEOUT = 3.0

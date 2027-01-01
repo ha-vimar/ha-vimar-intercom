@@ -214,10 +214,12 @@ number to compare with the VIEW app.
   60 ms Opus packet does not fit in Home Assistant's default 188-byte RTP packet, so the integration
   uses 1316.
 - Closing the last HomeKit view ends a call that HomeKit placed or answered: the Home app has no
-  hang-up button. A ring that was only previewed is left ringing, and a call someone else is watching
-  (a camera card, `/av`) stays up. If you press Talk and close the view before the panel confirms the
-  answer, the call is hung up as soon as it does. The hang-up runs on its own, so a closing view
-  never waits for the cloud to confirm it.
+  hang-up button. A 2 s grace period (extended to 3 s if a new session starts `SetupEndpoints`)
+  lets iOS hand off a view — for example tapping a doorbell notification to open the Home app —
+  onto the same live call without sending `BYE` mid-handoff. A ring that was only previewed is left
+  ringing, and a call someone else is watching (a camera card, `/av`) stays up. If you press Talk
+  and close the view before the panel confirms the answer, the call is hung up once the grace
+  elapses. The hang-up runs on its own, so a closing view never waits for the cloud to confirm it.
 - For a call without video (the indoor monitor calling), the view shows a black picture with the audio.
 
 ## The trap that still applies: controllers cache what you can do

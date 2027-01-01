@@ -6,6 +6,8 @@ import base64
 import hashlib
 import logging
 
+from Crypto.Cipher import AES
+
 from .const import DEFAULT_CLOUD_PROXY
 from .discovery import _NON_ROUTABLE
 
@@ -173,28 +175,9 @@ def extract_sip_credentials(fields: dict[str, str]) -> dict[str, str]:
     }
 
 
-# ─── Backend AES: prova pycryptodome, poi cryptography ──────────────────────
-
 def _aes_decrypt(key: bytes, ciphertext: bytes, iv: bytes) -> str:
     """AES-256-CBC decrypt, restituisce stringa UTF-8 senza padding."""
-    try:
-        from Crypto.Cipher import AES  # pycryptodome / pycryptodomex
-        cipher = AES.new(key, AES.MODE_CBC, iv)
-        plaintext = cipher.decrypt(ciphertext)
-    except ImportError:
-        try:
-            from cryptography.hazmat.backends import default_backend
-            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-            cipher_obj = Cipher(
-                algorithms.AES(key), modes.CBC(iv), backend=default_backend()
-            )
-            decryptor = cipher_obj.decryptor()
-            plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-        except ImportError as exc:
-            raise QRDecodeError(
-                "No AES library available. "
-                "Install pycryptodome: pip install pycryptodome"
-            ) from exc
+    plaintext = AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
 
     # Rimuovi PKCS7 padding
     if plaintext:

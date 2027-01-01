@@ -113,20 +113,5 @@ def test_a_payload_without_valid_padding_is_kept_whole():
     assert fields["x"] == "AAAAAAAAAA"
 
 
-def test_the_cryptography_backend_decrypts_when_pycryptodome_is_missing(monkeypatch):
-    import sys
-    monkeypatch.setitem(sys.modules, "Crypto.Cipher", None)  # import -> ImportError
-    fields = qr.decode(_make_qr(PAYLOAD))
-    assert fields["id"] == "12345" and fields["pwd"] == "secret"
-
-
-def test_no_aes_library_is_a_readable_error(monkeypatch):
-    import sys
-    monkeypatch.setitem(sys.modules, "Crypto.Cipher", None)
-    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers", None)
-    with pytest.raises(qr.QRDecodeError, match="pycryptodome"):
-        qr._aes_decrypt(b"k" * 32, b"c" * 16, b"i" * 16)
-
-
 def test_an_empty_plaintext_decrypts_to_an_empty_string():
     assert qr._aes_decrypt(b"k" * 32, b"", b"i" * 16) == ""

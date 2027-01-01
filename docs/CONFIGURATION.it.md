@@ -8,7 +8,7 @@
 - ffmpeg sull'host HA (dipendenza dichiarata nel manifest) per la camera.
 - Il **QR di abbinamento** dell'impianto Vimar (dall'app VIEW) **oppure** i parametri SIP manuali
   (id, password, domain, cloud proxy).
-- Requisiti Python, installati da Home Assistant: `pycryptodome` e `requests`; `HAP-python`,
+- Requisiti Python, installati da Home Assistant: `pycryptodome`, `requests` e `dnspython`; `HAP-python`,
   `PyQRCode` e `base36` per il campanello HomeKit facoltativo (già presenti nelle immagini ufficiali di
   Home Assistant). Nessuna libreria SIP esterna: lo stack è custom.
 
